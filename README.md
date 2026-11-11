@@ -1,4 +1,4 @@
-# NanoSched — SLO-Aware LLM Inference Scheduling
+# Nano-vLLM-Flash — SLO-Aware LLM Inference Scheduling
 
 基于 Xingkai Yu（GeeeekExplorer）的 [nano-vLLM](https://github.com/GeeeekExplorer/nano-vllm)，沿用 MIT License。在 NVIDIA H20 上研究可配置 TPOT 目标下的 Prefill/Decode 调度取舍，提供可运行推理入口、持续到达回放和真实性能报告。
 
