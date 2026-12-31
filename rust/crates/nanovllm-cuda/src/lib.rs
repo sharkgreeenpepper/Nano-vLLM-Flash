@@ -2,13 +2,14 @@ pub mod ffi;
 pub mod model;
 pub mod runner;
 
-pub use ffi::{NcclComm, PinnedBuf};
+pub use ffi::{NcclComm, PinnedBuf, ZeroablePod};
 pub use runner::CudaModelRunner;
 
 use anyhow::{bail, Result};
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::Arc;
+use uuid::Uuid;
 
 use nanovllm_core::config::Config;
 use nanovllm_core::engine::{LLMEngine, ModelRunner};
@@ -16,11 +17,30 @@ use nanovllm_core::ipc::ShmChannel;
 use nanovllm_core::sequence::Sequence;
 use nanovllm_core::tokenizer::{HfTokenizer, TokenizerBackend};
 
+fn reap_children(children: &mut [Child], force_kill: bool) {
+    for child in children.iter_mut() {
+        if force_kill {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+    }
+}
+
+fn check_children_alive(children: &mut [Child]) -> Result<()> {
+    for (idx, child) in children.iter_mut().enumerate() {
+        if let Some(status) = child.try_wait()? {
+            bail!("TP worker rank {} exited unexpectedly with {status}", idx + 1);
+        }
+    }
+    Ok(())
+}
+
 /// Wrapper owning Rank-0 `CudaModelRunner` plus spawned TP worker child processes (if TP > 1).
 pub struct DistributedCudaRunner {
     inner: CudaModelRunner,
     children: Vec<Child>,
     nccl_id_file: Option<PathBuf>,
+    exited: bool,
 }
 
 impl DistributedCudaRunner {
@@ -32,6 +52,7 @@ impl DistributedCudaRunner {
                 inner,
                 children: Vec::new(),
                 nccl_id_file: None,
+                exited: false,
             });
         }
 
@@ -45,14 +66,37 @@ impl DistributedCudaRunner {
         }
 
         let uid = NcclComm::unique_id()?;
-        let shm_name = format!("nanovllm-rs-{}", std::process::id());
+        let shm_name = format!(
+            "nanovllm-rs-{}-{}",
+            std::process::id(),
+            &Uuid::new_v4().simple().to_string()[..12]
+        );
         let shm = ShmChannel::create(&shm_name, tp)?;
 
         let id_file = std::env::temp_dir().join(format!("{shm_name}.nccl"));
         std::fs::write(&id_file, uid)?;
 
+        // Guard ensures any partially spawned workers & temp NCCL ID file are cleaned up on error.
+        struct LaunchGuard {
+            children: Vec<Child>,
+            id_file: Option<PathBuf>,
+        }
+        impl Drop for LaunchGuard {
+            fn drop(&mut self) {
+                reap_children(&mut self.children, true);
+                if let Some(ref path) = self.id_file {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+
+        let mut guard = LaunchGuard {
+            children: Vec::with_capacity(tp - 1),
+            id_file: Some(id_file.clone()),
+        };
+
         let exe = std::env::current_exe()?;
-        let mut children = Vec::with_capacity(tp - 1);
+        let parent_pid = std::process::id().to_string();
         for rank in 1..tp {
             let child = Command::new(&exe)
                 .arg("tp-worker")
@@ -66,6 +110,8 @@ impl DistributedCudaRunner {
                 .arg(&shm_name)
                 .arg("--nccl-id-file")
                 .arg(&id_file)
+                .arg("--parent-pid")
+                .arg(&parent_pid)
                 .arg("--max-seqs")
                 .arg(config.max_num_seqs.to_string())
                 .arg("--budget")
@@ -76,20 +122,31 @@ impl DistributedCudaRunner {
                 .arg(config.gpu_memory_utilization.to_string())
                 .arg("--kv-blocks")
                 .arg(config.num_kvcache_blocks.to_string())
+                .arg("--kvcache-block-size")
+                .arg(config.kvcache_block_size.to_string())
                 .args(if config.enforce_eager {
                     vec!["--eager"]
                 } else {
                     vec![]
                 })
                 .spawn()?;
-            children.push(child);
+            guard.children.push(child);
         }
 
-        let inner = CudaModelRunner::new(config, 0, Some(&uid), Some(shm))?;
+        let mut inner = CudaModelRunner::new(config, 0, Some(&uid), Some(shm))?;
+        // All workers have now opened SHM & completed NCCL init; unlink SHM name and remove
+        // the temporary NCCL ID file early so crashes/SIGKILL leave no stale files behind.
+        inner.unlink_shm_early();
+        if let Some(path) = guard.id_file.take() {
+            let _ = std::fs::remove_file(path);
+        }
+
+        let children = std::mem::take(&mut guard.children);
         Ok(Self {
             inner,
             children,
-            nccl_id_file: Some(id_file),
+            nccl_id_file: None,
+            exited: false,
         })
     }
 
@@ -100,18 +157,35 @@ impl DistributedCudaRunner {
 
 impl ModelRunner for DistributedCudaRunner {
     fn run(&mut self, seqs: &[&Sequence], is_prefill: bool) -> Result<Vec<u32>> {
-        self.inner.run(seqs, is_prefill)
+        let children = &mut self.children;
+        self.inner
+            .run_with_peer_check(seqs, is_prefill, || check_children_alive(children))
     }
 
     fn exit(&mut self) -> Result<()> {
-        let res = self.inner.exit();
-        for child in &mut self.children {
-            let _ = child.wait();
+        if self.exited {
+            return Ok(());
         }
-        if let Some(ref path) = self.nccl_id_file {
+        self.exited = true;
+        let res = self.inner.exit();
+        reap_children(&mut self.children, false);
+        if let Some(ref path) = self.nccl_id_file.take() {
             let _ = std::fs::remove_file(path);
         }
         res
+    }
+}
+
+impl Drop for DistributedCudaRunner {
+    fn drop(&mut self) {
+        if !self.exited {
+            self.exited = true;
+            let _ = self.inner.exit();
+            reap_children(&mut self.children, true);
+            if let Some(ref path) = self.nccl_id_file.take() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
     }
 }
 
@@ -120,6 +194,8 @@ pub fn create_cuda_engine(mut config: Config) -> Result<LLMEngine<DistributedCud
     if config.eos < 0 {
         if let Some(eos) = tokenizer.eos_token_id() {
             config.eos = eos;
+        } else if let Some(ref hf_eos) = config.hf_config.eos_token_id {
+            config.eos = hf_eos.primary();
         }
     }
     let runner = DistributedCudaRunner::launch(&mut config)?;

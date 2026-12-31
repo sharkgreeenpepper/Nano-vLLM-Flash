@@ -83,6 +83,8 @@ impl<R: ModelRunner> LLMEngine<R> {
         if config.eos < 0 {
             if let Some(eos) = tokenizer.eos_token_id() {
                 config.eos = eos;
+            } else if let Some(ref hf_eos) = config.hf_config.eos_token_id {
+                config.eos = hf_eos.primary();
             }
         }
         let scheduler = Scheduler::with_clock(&config, Arc::clone(&clock));
@@ -98,6 +100,11 @@ impl<R: ModelRunner> LLMEngine<R> {
 
     pub fn now(&self) -> f64 {
         self.clock.now()
+    }
+
+    pub fn set_clock(&mut self, clock: Arc<dyn Clock>) {
+        self.scheduler.set_clock(Arc::clone(&clock));
+        self.clock = clock;
     }
 
     pub fn exit(&mut self) -> Result<()> {
@@ -122,12 +129,14 @@ impl<R: ModelRunner> LLMEngine<R> {
         if token_ids.is_empty() || token_ids.iter().any(|&t| (t as usize) >= vocab_size) {
             bail!("Prompt must contain valid, nonempty token IDs");
         }
-        if token_ids.len() + sampling_params.max_tokens > self.config.max_model_len {
+        let total_tokens = token_ids.len().checked_add(sampling_params.max_tokens);
+        if total_tokens.is_none_or(|t| t > self.config.max_model_len) {
             bail!("Prompt plus output exceeds max_model_len");
         }
         // The last sampled token does not need a KV slot; all preceding tokens do.
-        let kv_cap = (self.config.num_kvcache_blocks as usize) * self.config.kvcache_block_size;
-        if token_ids.len() + sampling_params.max_tokens - 1 > kv_cap {
+        let kv_cap = (self.config.num_kvcache_blocks.max(0) as usize)
+            .saturating_mul(self.config.kvcache_block_size);
+        if total_tokens.unwrap().saturating_sub(1) > kv_cap {
             bail!("Prompt plus output cannot fit in the KV pool");
         }
         let seq = Sequence::new(token_ids, sampling_params, self.config.kvcache_block_size);

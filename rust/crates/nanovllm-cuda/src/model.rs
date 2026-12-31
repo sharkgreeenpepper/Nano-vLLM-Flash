@@ -132,26 +132,79 @@ pub struct QwenModel {
     pub scratch: ActivationScratch,
 }
 
+fn f32_to_bf16_bits(f: f32) -> u16 {
+    let bits = f.to_bits();
+    // Preserve NaN payload cleanly; round-to-nearest-even for finite values.
+    if f.is_nan() {
+        return ((bits >> 16) as u16) | 0x0040;
+    }
+    let lsb = (bits >> 16) & 1;
+    let rounded = bits.wrapping_add(0x7fff + lsb);
+    (rounded >> 16) as u16
+}
+
+fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = ((bits >> 15) as u32) << 31;
+    let exp = ((bits >> 10) & 0x1f) as u32;
+    let frac = (bits & 0x03ff) as u32;
+    let f32_bits = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let mut e: u32 = 127 - 14;
+            let mut f = frac;
+            while (f & 0x0400) == 0 {
+                f <<= 1;
+                e -= 1;
+            }
+            f &= 0x03ff;
+            sign | (e << 23) | (f << 13)
+        }
+    } else if exp == 0x1f {
+        sign | (0xff << 23) | (frac << 13)
+    } else {
+        sign | ((exp + (127 - 15)) << 23) | (frac << 13)
+    };
+    f32::from_bits(f32_bits)
+}
+
 fn convert_to_bf16_bytes(view: &TensorView<'_>) -> Result<Vec<u8>> {
     match view.dtype() {
         Dtype::BF16 => Ok(view.data().to_vec()),
+        Dtype::F16 => {
+            let src = view.data();
+            let count = src.len() / 2;
+            let mut out = Vec::with_capacity(count * 2);
+            for chunk in src.chunks_exact(2) {
+                let h = u16::from_le_bytes([chunk[0], chunk[1]]);
+                let bf16 = f32_to_bf16_bits(f16_bits_to_f32(h));
+                out.extend_from_slice(&bf16.to_le_bytes());
+            }
+            Ok(out)
+        }
         Dtype::F32 => {
             let src = view.data();
             let count = src.len() / 4;
             let mut out = Vec::with_capacity(count * 2);
             for chunk in src.chunks_exact(4) {
                 let f = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                let bits = f.to_bits();
-                // Round-to-nearest-even FP32 -> BF16
-                let lsb = (bits >> 16) & 1;
-                let rounded = bits.wrapping_add(0x7fff + lsb);
-                let bf16 = (rounded >> 16) as u16;
+                let bf16 = f32_to_bf16_bits(f);
                 out.extend_from_slice(&bf16.to_le_bytes());
             }
             Ok(out)
         }
-        other => bail!("Unsupported checkpoint tensor dtype {:?} (expected BF16 or F32)", other),
+        other => bail!(
+            "Unsupported checkpoint tensor dtype {:?} (expected BF16, F16 or F32)",
+            other
+        ),
     }
+}
+
+fn expect_shape(name: &str, got: &[usize], expected: &[usize]) -> Result<()> {
+    if got != expected {
+        bail!("Shape mismatch for tensor {name}: expected {expected:?}, got {got:?}");
+    }
+    Ok(())
 }
 
 fn slice_rows_bf16(data: &[u8], cols: usize, row_start: usize, row_count: usize) -> &[u8] {
@@ -189,12 +242,36 @@ impl QwenModel {
         max_seqs: usize,
         stream: &CudaStream,
     ) -> Result<(Self, WeightLoadReport)> {
+        if tp_size == 0 || tp_rank >= tp_size {
+            bail!("Invalid TP configuration: tp_rank={tp_rank}, tp_size={tp_size}");
+        }
+        if hf.num_hidden_layers == 0
+            || hf.hidden_size == 0
+            || hf.vocab_size == 0
+            || hf.intermediate_size == 0
+            || hf.num_attention_heads == 0
+            || hf.num_key_value_heads == 0
+        {
+            bail!("Model config dimensions (layers, hidden, vocab, intermediate, heads) must be positive");
+        }
+        if hf.num_attention_heads % tp_size != 0
+            || hf.num_key_value_heads % tp_size != 0
+            || hf.vocab_size % tp_size != 0
+            || hf.intermediate_size % tp_size != 0
+        {
+            bail!("Model dimensions must be divisible by tp_size={tp_size}");
+        }
         let head_dim = hf.resolved_head_dim();
-        if head_dim % 32 != 0 || head_dim > 256 {
-            bail!("Unsupported head_dim={head_dim} (must be multiple of 32 and <= 256)");
+        if head_dim == 0 || head_dim % 32 != 0 || head_dim > 256 {
+            bail!("Unsupported head_dim={head_dim} (must be positive multiple of 32 and <= 256)");
         }
         let num_heads = hf.num_attention_heads / tp_size;
         let num_kv_heads = hf.num_key_value_heads / tp_size;
+        if num_heads == 0 || num_kv_heads == 0 || num_heads % num_kv_heads != 0 {
+            bail!("Invalid per-rank heads: num_heads={num_heads}, num_kv_heads={num_kv_heads}");
+        }
+        let total_q_dim = hf.num_attention_heads * head_dim;
+        let total_kv_dim = hf.num_key_value_heads * head_dim;
         let q_dim = num_heads * head_dim;
         let kv_dim = num_kv_heads * head_dim;
         let qkv_dim = q_dim + 2 * kv_dim;
@@ -260,78 +337,102 @@ impl QwenModel {
         )?;
 
         let report = load_safetensors_dir(model_dir, &hf, |raw_name, target, view| {
-            let bf16 = convert_to_bf16_bytes(view)?;
             let shape = view.shape();
+            let bf16 = convert_to_bf16_bytes(view)?;
 
             match target {
                 PackedTarget::Direct(name) => {
                     if name == "model.embed_tokens.weight" {
+                        expect_shape(raw_name, shape, &[hf.vocab_size, hidden])?;
                         let slice = slice_rows_bf16(&bf16, hidden, vocab_start, vocab_per_rank);
-                        embed_tokens.copy_from_host_async(slice, stream)?;
+                        // SAFETY: synchronized immediately below before `bf16` is dropped.
+                        unsafe { embed_tokens.copy_from_host_async(slice, stream)? };
                     } else if name == "model.norm.weight" {
-                        final_norm.copy_from_host_async(&bf16, stream)?;
+                        expect_shape(raw_name, shape, &[hidden])?;
+                        unsafe { final_norm.copy_from_host_async(&bf16, stream)? };
                     } else if name == "lm_head.weight" {
+                        expect_shape(raw_name, shape, &[hf.vocab_size, hidden])?;
                         if let Some(ref buf) = lm_head {
                             let slice = slice_rows_bf16(&bf16, hidden, vocab_start, vocab_per_rank);
-                            buf.copy_from_host_async(slice, stream)?;
+                            unsafe { buf.copy_from_host_async(slice, stream)? };
                         }
                     } else if let Some(rest) = name.strip_prefix("model.layers.") {
-                        let dot = rest.find('.').unwrap();
+                        let dot = rest
+                            .find('.')
+                            .ok_or_else(|| anyhow::anyhow!("Malformed layer tensor {raw_name}"))?;
                         let layer_idx: usize = rest[..dot].parse()?;
+                        let layer = layers.get(layer_idx).ok_or_else(|| {
+                            anyhow::anyhow!("Layer index {layer_idx} out of range for {raw_name}")
+                        })?;
                         let suffix = &rest[dot + 1..];
-                        let layer = &layers[layer_idx];
                         match suffix {
                             "input_layernorm.weight" => {
-                                layer.input_layernorm.copy_from_host_async(&bf16, stream)?;
+                                expect_shape(raw_name, shape, &[hidden])?;
+                                unsafe { layer.input_layernorm.copy_from_host_async(&bf16, stream)? };
                             }
                             "post_attention_layernorm.weight" => {
-                                layer
-                                    .post_attention_layernorm
-                                    .copy_from_host_async(&bf16, stream)?;
+                                expect_shape(raw_name, shape, &[hidden])?;
+                                unsafe {
+                                    layer
+                                        .post_attention_layernorm
+                                        .copy_from_host_async(&bf16, stream)?;
+                                }
                             }
                             "self_attn.q_norm.weight" => {
-                                layer
-                                    .q_norm
-                                    .as_ref()
-                                    .unwrap()
-                                    .copy_from_host_async(&bf16, stream)?;
+                                expect_shape(raw_name, shape, &[head_dim])?;
+                                let buf = layer.q_norm.as_ref().ok_or_else(|| {
+                                    anyhow::anyhow!("Unexpected q_norm tensor {raw_name}")
+                                })?;
+                                unsafe { buf.copy_from_host_async(&bf16, stream)? };
                             }
                             "self_attn.k_norm.weight" => {
-                                layer
-                                    .k_norm
-                                    .as_ref()
-                                    .unwrap()
-                                    .copy_from_host_async(&bf16, stream)?;
+                                expect_shape(raw_name, shape, &[head_dim])?;
+                                let buf = layer.k_norm.as_ref().ok_or_else(|| {
+                                    anyhow::anyhow!("Unexpected k_norm tensor {raw_name}")
+                                })?;
+                                unsafe { buf.copy_from_host_async(&bf16, stream)? };
                             }
                             "self_attn.o_proj.weight" => {
+                                expect_shape(raw_name, shape, &[hidden, total_q_dim])?;
                                 // RowParallelLinear: shard along dim 1 (columns)
                                 if tp_size == 1 {
-                                    layer.o_proj_weight.copy_from_host_async(&bf16, stream)?;
+                                    unsafe {
+                                        layer.o_proj_weight.copy_from_host_async(&bf16, stream)?;
+                                    }
                                 } else {
-                                    let cols = shape[1];
                                     let shard = slice_cols_bf16(
                                         &bf16,
                                         hidden,
-                                        cols,
+                                        total_q_dim,
                                         tp_rank * q_dim,
                                         q_dim,
                                     );
-                                    layer.o_proj_weight.copy_from_host_async(&shard, stream)?;
+                                    unsafe {
+                                        layer.o_proj_weight.copy_from_host_async(&shard, stream)?;
+                                    }
                                 }
                             }
                             "mlp.down_proj.weight" => {
+                                expect_shape(raw_name, shape, &[hidden, hf.intermediate_size])?;
                                 if tp_size == 1 {
-                                    layer.down_proj_weight.copy_from_host_async(&bf16, stream)?;
+                                    unsafe {
+                                        layer
+                                            .down_proj_weight
+                                            .copy_from_host_async(&bf16, stream)?;
+                                    }
                                 } else {
-                                    let cols = shape[1];
                                     let shard = slice_cols_bf16(
                                         &bf16,
                                         hidden,
-                                        cols,
+                                        hf.intermediate_size,
                                         tp_rank * inter_per_rank,
                                         inter_per_rank,
                                     );
-                                    layer.down_proj_weight.copy_from_host_async(&shard, stream)?;
+                                    unsafe {
+                                        layer
+                                            .down_proj_weight
+                                            .copy_from_host_async(&shard, stream)?;
+                                    }
                                 }
                             }
                             other => bail!("Unhandled layer tensor {raw_name} ({other})"),
@@ -341,43 +442,70 @@ impl QwenModel {
                     }
                 }
                 PackedTarget::Qkv { target_name, shard } => {
-                    let rest = target_name.strip_prefix("model.layers.").unwrap();
-                    let dot = rest.find('.').unwrap();
+                    let rest = target_name
+                        .strip_prefix("model.layers.")
+                        .ok_or_else(|| anyhow::anyhow!("Malformed QKV tensor {raw_name}"))?;
+                    let dot = rest
+                        .find('.')
+                        .ok_or_else(|| anyhow::anyhow!("Malformed QKV tensor {raw_name}"))?;
                     let layer_idx: usize = rest[..dot].parse()?;
-                    let layer = &layers[layer_idx];
+                    let layer = layers.get(layer_idx).ok_or_else(|| {
+                        anyhow::anyhow!("Layer index {layer_idx} out of range for {raw_name}")
+                    })?;
                     let is_bias = target_name.ends_with(".bias");
-                    let (row_off, row_cnt) = match shard {
-                        'q' => (0, q_dim),
-                        'k' => (q_dim, kv_dim),
-                        'v' => (q_dim + kv_dim, kv_dim),
+                    let (row_off, row_cnt, total_rows) = match shard {
+                        'q' => (0, q_dim, total_q_dim),
+                        'k' => (q_dim, kv_dim, total_kv_dim),
+                        'v' => (q_dim + kv_dim, kv_dim, total_kv_dim),
                         _ => unreachable!(),
                     };
                     if is_bias {
-                        let bias_buf = layer.qkv_bias.as_ref().unwrap();
+                        expect_shape(raw_name, shape, &[total_rows])?;
+                        let bias_buf = layer.qkv_bias.as_ref().ok_or_else(|| {
+                            anyhow::anyhow!("Unexpected QKV bias tensor {raw_name}")
+                        })?;
                         let slice = slice_rows_bf16(&bf16, 1, tp_rank * row_cnt, row_cnt);
-                        bias_buf.copy_from_host_offset_async(row_off * BF16_BYTES, slice, stream)?;
+                        unsafe {
+                            bias_buf.copy_from_host_offset_async(
+                                row_off * BF16_BYTES,
+                                slice,
+                                stream,
+                            )?;
+                        }
                     } else {
+                        expect_shape(raw_name, shape, &[total_rows, hidden])?;
                         let slice = slice_rows_bf16(&bf16, hidden, tp_rank * row_cnt, row_cnt);
-                        layer.qkv_weight.copy_from_host_offset_async(
+                        unsafe {
+                            layer.qkv_weight.copy_from_host_offset_async(
+                                row_off * hidden * BF16_BYTES,
+                                slice,
+                                stream,
+                            )?;
+                        }
+                    }
+                }
+                PackedTarget::GateUp { target_name, shard } => {
+                    let rest = target_name
+                        .strip_prefix("model.layers.")
+                        .ok_or_else(|| anyhow::anyhow!("Malformed GateUp tensor {raw_name}"))?;
+                    let dot = rest
+                        .find('.')
+                        .ok_or_else(|| anyhow::anyhow!("Malformed GateUp tensor {raw_name}"))?;
+                    let layer_idx: usize = rest[..dot].parse()?;
+                    let layer = layers.get(layer_idx).ok_or_else(|| {
+                        anyhow::anyhow!("Layer index {layer_idx} out of range for {raw_name}")
+                    })?;
+                    expect_shape(raw_name, shape, &[hf.intermediate_size, hidden])?;
+                    let slice =
+                        slice_rows_bf16(&bf16, hidden, tp_rank * inter_per_rank, inter_per_rank);
+                    let row_off = shard * inter_per_rank;
+                    unsafe {
+                        layer.gate_up_weight.copy_from_host_offset_async(
                             row_off * hidden * BF16_BYTES,
                             slice,
                             stream,
                         )?;
                     }
-                }
-                PackedTarget::GateUp { target_name, shard } => {
-                    let rest = target_name.strip_prefix("model.layers.").unwrap();
-                    let dot = rest.find('.').unwrap();
-                    let layer_idx: usize = rest[..dot].parse()?;
-                    let layer = &layers[layer_idx];
-                    let slice =
-                        slice_rows_bf16(&bf16, hidden, tp_rank * inter_per_rank, inter_per_rank);
-                    let row_off = shard * inter_per_rank;
-                    layer.gate_up_weight.copy_from_host_offset_async(
-                        row_off * hidden * BF16_BYTES,
-                        slice,
-                        stream,
-                    )?;
                 }
             }
             stream.synchronize()?;
@@ -473,9 +601,10 @@ impl QwenModel {
             "nv_embedding_bf16",
         )?;
         if self.tp_size > 1 {
-            if let Some(comm) = nccl {
-                comm.all_reduce_bf16(self.scratch.hidden.ptr(), n * h, stream)?;
-            }
+            let comm = nccl.ok_or_else(|| {
+                anyhow::anyhow!("tp_size={} requires an active NcclComm", self.tp_size)
+            })?;
+            unsafe { comm.all_reduce_bf16(self.scratch.hidden.ptr(), n * h, stream)? };
         }
 
         // 2. Decoder layers
@@ -530,16 +659,18 @@ impl QwenModel {
                 .qkv_bias
                 .as_ref()
                 .map_or(ptr::null(), |b| b.ptr() as *const c_void);
-            cublas.gemm_bf16(
-                self.scratch.normed.ptr(),
-                layer.qkv_weight.ptr(),
-                bias_ptr,
-                self.scratch.qkv.ptr(),
-                n,
-                qkv_dim,
-                h,
-                stream,
-            )?;
+            unsafe {
+                cublas.gemm_bf16(
+                    self.scratch.normed.ptr(),
+                    layer.qkv_weight.ptr(),
+                    bias_ptr,
+                    self.scratch.qkv.ptr(),
+                    n,
+                    qkv_dim,
+                    h,
+                    stream,
+                )?;
+            }
 
             check(
                 unsafe {
@@ -683,20 +814,23 @@ impl QwenModel {
             }
 
             // O projection (RowParallel + AllReduce)
-            cublas.gemm_bf16(
-                self.scratch.attn_out.ptr(),
-                layer.o_proj_weight.ptr(),
-                ptr::null(),
-                self.scratch.hidden.ptr(),
-                n,
-                h,
-                self.q_dim,
-                stream,
-            )?;
+            unsafe {
+                cublas.gemm_bf16(
+                    self.scratch.attn_out.ptr(),
+                    layer.o_proj_weight.ptr(),
+                    ptr::null(),
+                    self.scratch.hidden.ptr(),
+                    n,
+                    h,
+                    self.q_dim,
+                    stream,
+                )?;
+            }
             if self.tp_size > 1 {
-                if let Some(comm) = nccl {
-                    comm.all_reduce_bf16(self.scratch.hidden.ptr(), n * h, stream)?;
-                }
+                let comm = nccl.ok_or_else(|| {
+                    anyhow::anyhow!("tp_size={} requires an active NcclComm", self.tp_size)
+                })?;
+                unsafe { comm.all_reduce_bf16(self.scratch.hidden.ptr(), n * h, stream)? };
             }
 
             // Post-attention RMSNorm + residual add
@@ -717,16 +851,18 @@ impl QwenModel {
             )?;
 
             // MLP: gate_up_proj -> SiLU * mul -> down_proj (+ AllReduce)
-            cublas.gemm_bf16(
-                self.scratch.normed.ptr(),
-                layer.gate_up_weight.ptr(),
-                ptr::null(),
-                self.scratch.gate_up.ptr(),
-                n,
-                2 * self.inter_per_rank,
-                h,
-                stream,
-            )?;
+            unsafe {
+                cublas.gemm_bf16(
+                    self.scratch.normed.ptr(),
+                    layer.gate_up_weight.ptr(),
+                    ptr::null(),
+                    self.scratch.gate_up.ptr(),
+                    n,
+                    2 * self.inter_per_rank,
+                    h,
+                    stream,
+                )?;
+            }
             check(
                 unsafe {
                     nv_silu_and_mul_bf16(
@@ -739,20 +875,23 @@ impl QwenModel {
                 },
                 "nv_silu_and_mul_bf16",
             )?;
-            cublas.gemm_bf16(
-                self.scratch.mlp_mid.ptr(),
-                layer.down_proj_weight.ptr(),
-                ptr::null(),
-                self.scratch.hidden.ptr(),
-                n,
-                h,
-                self.inter_per_rank,
-                stream,
-            )?;
+            unsafe {
+                cublas.gemm_bf16(
+                    self.scratch.mlp_mid.ptr(),
+                    layer.down_proj_weight.ptr(),
+                    ptr::null(),
+                    self.scratch.hidden.ptr(),
+                    n,
+                    h,
+                    self.inter_per_rank,
+                    stream,
+                )?;
+            }
             if self.tp_size > 1 {
-                if let Some(comm) = nccl {
-                    comm.all_reduce_bf16(self.scratch.hidden.ptr(), n * h, stream)?;
-                }
+                let comm = nccl.ok_or_else(|| {
+                    anyhow::anyhow!("tp_size={} requires an active NcclComm", self.tp_size)
+                })?;
+                unsafe { comm.all_reduce_bf16(self.scratch.hidden.ptr(), n * h, stream)? };
             }
         }
 
@@ -813,16 +952,18 @@ impl QwenModel {
             .as_ref()
             .unwrap_or(&self.weights.embed_tokens);
 
-        cublas.gemm_bf16(
-            lm_input,
-            lm_weight.ptr(),
-            ptr::null(),
-            self.scratch.local_logits.ptr(),
-            num_seqs,
-            self.vocab_per_rank,
-            h,
-            stream,
-        )?;
+        unsafe {
+            cublas.gemm_bf16(
+                lm_input,
+                lm_weight.ptr(),
+                ptr::null(),
+                self.scratch.local_logits.ptr(),
+                num_seqs,
+                self.vocab_per_rank,
+                h,
+                stream,
+            )?;
+        }
 
         if self.tp_size == 1 {
             return Ok(self.scratch.local_logits.ptr() as *const c_void);
@@ -830,7 +971,10 @@ impl QwenModel {
 
         let gathered = self.scratch.gathered_logits.as_ref().unwrap();
         let full = self.scratch.full_logits.as_ref().unwrap();
-        if let Some(comm) = nccl {
+        let comm = nccl.ok_or_else(|| {
+            anyhow::anyhow!("tp_size={} requires an active NcclComm", self.tp_size)
+        })?;
+        unsafe {
             comm.all_gather_bf16(
                 self.scratch.local_logits.ptr(),
                 gathered.ptr(),

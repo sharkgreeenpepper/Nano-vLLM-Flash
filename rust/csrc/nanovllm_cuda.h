@@ -213,6 +213,7 @@ int nv_nccl_get_unique_id(uint8_t out_id_128[128]);
 int nv_nccl_comm_init_rank(NvNccl* out, int world_size, const uint8_t id_128[128], int rank);
 int nv_nccl_comm_destroy(NvNccl comm);
 int nv_nccl_all_reduce_bf16(NvNccl comm, void* buf_bf16, size_t count, NvStream stream);
+int nv_nccl_all_reduce_min_i64(NvNccl comm, int64_t* buf_i64, size_t count, NvStream stream);
 int nv_nccl_all_gather_bf16(
     NvNccl comm,
     const void* send_bf16,

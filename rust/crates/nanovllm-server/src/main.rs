@@ -1,4 +1,3 @@
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -116,6 +115,8 @@ enum Commands {
         shm_name: String,
         #[arg(long)]
         nccl_id_file: PathBuf,
+        #[arg(long)]
+        parent_pid: Option<u32>,
         #[arg(long, default_value_t = 16)]
         max_seqs: usize,
         #[arg(long, default_value_t = 2048)]
@@ -126,9 +127,34 @@ enum Commands {
         memory_utilization: f64,
         #[arg(long, default_value_t = -1)]
         kv_blocks: isize,
+        #[arg(long, default_value_t = 256)]
+        kvcache_block_size: usize,
         #[arg(long)]
         eager: bool,
     },
+}
+
+async fn wait_for_shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            let _ = sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => { tracing::info!("Received SIGINT, shutting down..."); }
+        _ = terminate => { tracing::info!("Received SIGTERM, shutting down..."); }
+    }
 }
 
 #[tokio::main]
@@ -149,12 +175,13 @@ async fn main() -> Result<()> {
             max_tokens,
             ignore_eos,
         } => {
+            // Validate CLI/sampling arguments BEFORE allocating GPU memory and loading weights.
+            let sp = SamplingParams::new(temperature, max_tokens, ignore_eos)?;
             let cfg = engine_args.to_config()?;
             let t_init = Instant::now();
             let mut engine = create_cuda_engine(cfg)?;
             let init_s = t_init.elapsed().as_secs_f64();
 
-            let sp = SamplingParams::new(temperature, max_tokens, ignore_eos)?;
             let params = vec![sp; prompt.len()];
             let inputs: Vec<PromptInput> = prompt.iter().cloned().map(PromptInput::Text).collect();
 
@@ -184,12 +211,17 @@ async fn main() -> Result<()> {
             let cfg = engine_args.to_config()?;
             let worker = InferenceWorker::start(move || create_cuda_engine(cfg), max_pending).await?;
             let app = create_router(Arc::clone(&worker));
-            let addr: SocketAddr = format!("{host}:{port}").parse()?;
+            // Tuple bind supports IPv4, IPv6 (e.g. ::1), and hostnames cleanly.
+            let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
+            let addr = listener.local_addr()?;
             tracing::info!("Listening on http://{addr}");
-            let listener = tokio::net::TcpListener::bind(addr).await?;
+            let shutdown_worker = Arc::clone(&worker);
             axum::serve(listener, app)
-                .with_graceful_shutdown(async {
-                    let _ = tokio::signal::ctrl_c().await;
+                .with_graceful_shutdown(async move {
+                    wait_for_shutdown_signal().await;
+                    // Stop the worker BEFORE axum waits on active SSE connections so in-flight
+                    // streams immediately receive their terminal cancelled event and close.
+                    shutdown_worker.stop().await;
                 })
                 .await?;
             worker.stop().await;
@@ -200,13 +232,25 @@ async fn main() -> Result<()> {
             world_size,
             shm_name,
             nccl_id_file,
+            parent_pid,
             max_seqs,
             budget,
             max_model_len,
             memory_utilization,
             kv_blocks,
+            kvcache_block_size,
             eager,
         } => {
+            #[cfg(target_os = "linux")]
+            unsafe {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                if let Some(expected_ppid) = parent_pid {
+                    if (libc::getppid() as u32) != expected_ppid {
+                        anyhow::bail!("Parent process {expected_ppid} exited before TP worker startup");
+                    }
+                }
+            }
+
             let mut cfg = Config::from_model_dir(&model)?;
             cfg.tensor_parallel_size = world_size;
             cfg.max_num_seqs = max_seqs;
@@ -214,6 +258,7 @@ async fn main() -> Result<()> {
             cfg.max_model_len = max_model_len;
             cfg.gpu_memory_utilization = memory_utilization;
             cfg.num_kvcache_blocks = kv_blocks;
+            cfg.kvcache_block_size = kvcache_block_size;
             cfg.enforce_eager = eager;
             cfg.validate()?;
 
@@ -223,7 +268,7 @@ async fn main() -> Result<()> {
                 .map_err(|_| anyhow::anyhow!("Invalid NCCL unique ID file length"))?;
             let shm = ShmChannel::open(&shm_name, rank, world_size)?;
             let mut runner = CudaModelRunner::new(&mut cfg, rank, Some(&uid), Some(shm))?;
-            runner.run_tp_worker_loop()?;
+            runner.run_tp_worker_loop(parent_pid)?;
         }
     }
     Ok(())

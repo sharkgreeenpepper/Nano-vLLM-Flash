@@ -61,14 +61,29 @@ impl TokenizerBackend for HfTokenizer {
     }
 }
 
-/// Incremental UTF-8 safe streaming text accumulator (O(1) sliding window per token).
+/// Incremental UTF-8 safe streaming text accumulator (bounded O(1) sliding window per token).
+///
+/// Mirrors `tokenizers::DecodeStream`'s prefix-window algorithm while also:
+/// - discarding zero-output tokens (e.g. skipped special tokens when `ignore_eos = true`)
+///   from the active decode window so consecutive special tokens stay O(1),
+/// - gracefully handling decoder boundary rewrites without O(N^2) stalls or tail loss.
 #[derive(Debug, Default)]
 pub struct TextAccumulator {
     pub token_ids: Vec<u32>,
     pub text: String,
-    prefix_offset: usize,
-    read_offset: usize,
+    window: Vec<u32>,
+    prefix_len: usize,
+    prefix_text: String,
     finalized: bool,
+}
+
+fn common_char_prefix_len(a: &str, b: &str) -> usize {
+    a.char_indices()
+        .zip(b.char_indices())
+        .take_while(|((_, ca), (_, cb))| ca == cb)
+        .last()
+        .map(|((idx, ch), _)| idx + ch.len_utf8())
+        .unwrap_or(0)
 }
 
 impl TextAccumulator {
@@ -78,55 +93,74 @@ impl TextAccumulator {
 
     pub fn push(&mut self, token_id: u32) {
         self.token_ids.push(token_id);
+        self.window.push(token_id);
     }
 
     pub fn flush(&mut self, tokenizer: &dyn TokenizerBackend, final_flush: bool) -> Result<String> {
         let mut delta = String::new();
 
-        if self.read_offset < self.token_ids.len() {
-            let prefix_text = if self.prefix_offset < self.read_offset {
-                tokenizer.decode(&self.token_ids[self.prefix_offset..self.read_offset], true)?
-            } else {
-                String::new()
-            };
-            let new_text = tokenizer.decode(&self.token_ids[self.prefix_offset..], true)?;
-
+        if self.window.len() > self.prefix_len {
+            let new_text = tokenizer.decode(&self.window, true)?;
             if !new_text.ends_with('\u{FFFD}') {
-                if new_text.len() > prefix_text.len() && new_text.starts_with(&prefix_text) {
-                    let piece = &new_text[prefix_text.len()..];
+                if new_text.len() > self.prefix_text.len()
+                    && new_text.starts_with(&self.prefix_text)
+                {
+                    let piece = &new_text[self.prefix_text.len()..];
                     delta.push_str(piece);
                     self.text.push_str(piece);
-                    self.prefix_offset = self.read_offset;
-                    self.read_offset = self.token_ids.len();
-                } else if new_text == prefix_text {
-                    // E.g. skipped special token (EOS) produced no text.
-                    self.read_offset = self.token_ids.len();
+                    self.window.drain(..self.prefix_len);
+                    self.prefix_len = self.window.len();
+                    self.prefix_text = tokenizer.decode(&self.window, true)?;
+                } else if new_text == self.prefix_text {
+                    // Skipped special token(s) produced no text: drop them from the sliding
+                    // window while keeping the prefix context intact so decode stays O(1).
+                    self.window.truncate(self.prefix_len);
+                } else {
+                    // Decoder rewrote a boundary character: emit suffix past the common prefix
+                    // and advance the window to avoid stalling into O(N^2) re-decoding.
+                    let common = common_char_prefix_len(&self.prefix_text, &new_text);
+                    let piece = &new_text[common..];
+                    delta.push_str(piece);
+                    self.text.push_str(piece);
+                    self.window.drain(..self.prefix_len);
+                    self.prefix_len = self.window.len();
+                    self.prefix_text = tokenizer.decode(&self.window, true)?;
                 }
+            } else if self.window.len().saturating_sub(self.prefix_len) >= 32 {
+                // Guard against unbounded growth on pathological invalid UTF-8 runs.
+                let common = common_char_prefix_len(&self.prefix_text, &new_text);
+                let piece = &new_text[common..];
+                delta.push_str(piece);
+                self.text.push_str(piece);
+                self.window.drain(..self.prefix_len);
+                self.prefix_len = self.window.len();
+                self.prefix_text = tokenizer.decode(&self.window, true)?;
             }
         }
 
         if final_flush && !self.finalized {
-            if self.read_offset < self.token_ids.len() {
-                let prefix_text = if self.prefix_offset < self.read_offset {
-                    tokenizer.decode(&self.token_ids[self.prefix_offset..self.read_offset], true)?
-                } else {
-                    String::new()
-                };
-                let final_tail = tokenizer.decode(&self.token_ids[self.prefix_offset..], true)?;
-                if final_tail.starts_with(&prefix_text) {
-                    let piece = &final_tail[prefix_text.len()..];
+            if self.window.len() > self.prefix_len {
+                let final_tail = tokenizer.decode(&self.window, true)?;
+                if final_tail.starts_with(&self.prefix_text) {
+                    let piece = &final_tail[self.prefix_text.len()..];
                     delta.push_str(piece);
                     self.text.push_str(piece);
                 } else {
-                    // Fallback: decode full sequence and emit suffix.
                     let full = tokenizer.decode(&self.token_ids, true)?;
                     if full.starts_with(&self.text) {
                         let piece = &full[self.text.len()..];
                         delta.push_str(piece);
                         self.text.push_str(piece);
+                    } else {
+                        // Last-resort: decode only the uncommitted tail tokens so text is never dropped.
+                        let tail_only = tokenizer.decode(&self.window[self.prefix_len..], true)?;
+                        delta.push_str(&tail_only);
+                        self.text.push_str(&tail_only);
                     }
                 }
-                self.read_offset = self.token_ids.len();
+                self.window.drain(..self.prefix_len);
+                self.prefix_len = self.window.len();
+                self.prefix_text = tokenizer.decode(&self.window, true)?;
             }
             self.finalized = true;
         }

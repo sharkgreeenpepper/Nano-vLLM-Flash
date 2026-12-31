@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::sync::{Arc, Mutex};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -17,7 +18,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-use nanovllm_core::{LLMEngine, ModelRunner, PromptInput, SamplingParams, TextAccumulator};
+use nanovllm_core::{
+    Clock, LLMEngine, ModelRunner, MonotonicClock, PromptInput, SamplingParams, TextAccumulator,
+};
+
+const STREAM_CHANNEL_CAPACITY: usize = 1024;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
@@ -157,7 +162,7 @@ enum WorkerCommand {
         request_id: String,
         generation_tag: u64,
         queued_at: f64,
-        events_tx: mpsc::UnboundedSender<StreamItem>,
+        events_tx: mpsc::Sender<StreamItem>,
         reply: oneshot::Sender<Result<(), ServiceError>>,
     },
     Cancel {
@@ -177,7 +182,8 @@ struct ActiveRequest {
     request_id: String,
     generation_tag: u64,
     seq_id: u64,
-    events_tx: mpsc::UnboundedSender<StreamItem>,
+    streaming: bool,
+    events_tx: mpsc::Sender<StreamItem>,
     decoder: TextAccumulator,
     queued_at: f64,
     admitted_at: Option<f64>,
@@ -195,7 +201,7 @@ struct WorkerControl {
 pub struct InferenceWorker {
     tx: Sender<WorkerCommand>,
     control: Mutex<WorkerControl>,
-    origin: Instant,
+    clock: Arc<MonotonicClock>,
 }
 
 impl InferenceWorker {
@@ -209,7 +215,7 @@ impl InferenceWorker {
         }
         let (tx, rx) = unbounded::<WorkerCommand>();
         let (ready_tx, ready_rx) = oneshot::channel::<Result<(), String>>();
-        let origin = Instant::now();
+        let clock = Arc::new(MonotonicClock::new());
         let worker = Arc::new(Self {
             tx,
             control: Mutex::new(WorkerControl {
@@ -218,16 +224,16 @@ impl InferenceWorker {
                 next_tag: 1,
                 thread: None,
             }),
-            origin,
+            clock,
         });
 
         let worker_ref = Arc::clone(&worker);
         let handle = thread::Builder::new()
             .name("nanosched-inference".to_string())
             .spawn(move || {
-                run_worker_loop(worker_ref, engine_factory, rx, ready_tx, max_pending);
+                run_worker_thread(worker_ref, engine_factory, rx, ready_tx, max_pending);
             })?;
-        worker.control.lock().unwrap().thread = Some(handle);
+        worker.lock_control().thread = Some(handle);
 
         match ready_rx.await {
             Ok(Ok(())) => Ok(worker),
@@ -236,12 +242,22 @@ impl InferenceWorker {
         }
     }
 
+    fn lock_control(&self) -> MutexGuard<'_, WorkerControl> {
+        self.control
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     pub fn now(&self) -> f64 {
-        self.origin.elapsed().as_secs_f64()
+        self.clock.now()
+    }
+
+    pub fn failure_message(&self) -> Option<String> {
+        self.lock_control().failure.clone()
     }
 
     fn send_cmd(&self, cmd: WorkerCommand) -> Result<(), ServiceError> {
-        let guard = self.control.lock().unwrap();
+        let guard = self.lock_control();
         if !guard.accepting {
             return Err(ServiceError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -260,10 +276,10 @@ impl InferenceWorker {
     }
 
     pub async fn submit(
-        &self,
+        self: &Arc<Self>,
         body: GenerateRequest,
         request_id: String,
-    ) -> Result<(u64, mpsc::UnboundedReceiver<StreamItem>), ServiceError> {
+    ) -> Result<(u64, mpsc::Receiver<StreamItem>), ServiceError> {
         if let Some(ref rid) = body.request_id {
             if rid.is_empty() || rid.len() > 128 {
                 return Err(ServiceError::new(
@@ -279,10 +295,10 @@ impl InferenceWorker {
             ));
         }
         let queued_at = self.now();
-        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let (events_tx, events_rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
         let (reply_tx, reply_rx) = oneshot::channel();
         let tag = {
-            let mut g = self.control.lock().unwrap();
+            let mut g = self.lock_control();
             if !g.accepting {
                 return Err(ServiceError::new(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -296,7 +312,7 @@ impl InferenceWorker {
             self.tx
                 .send(WorkerCommand::Submit {
                     body,
-                    request_id,
+                    request_id: request_id.clone(),
                     generation_tag: t,
                     queued_at,
                     events_tx,
@@ -310,17 +326,27 @@ impl InferenceWorker {
                 })?;
             t
         };
-        reply_rx.await.map_err(|_| {
+        // Guard cancels the queued request if this future is dropped while awaiting reply_rx.
+        let mut pending_guard = CancelOnDrop {
+            worker: Arc::clone(self),
+            request_id,
+            tag,
+            armed: true,
+        };
+        let reply_res = reply_rx.await.map_err(|_| {
             ServiceError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "Inference worker stopped",
+                self.failure_message()
+                    .unwrap_or_else(|| "Inference worker stopped".to_string()),
             )
-        })??;
+        })?;
+        pending_guard.armed = false;
+        reply_res?;
         Ok((tag, events_rx))
     }
 
     pub fn cancel_nowait(&self, request_id: String, expected_tag: Option<u64>) {
-        let guard = self.control.lock().unwrap();
+        let guard = self.lock_control();
         if guard.accepting {
             let _ = self.tx.send(WorkerCommand::Cancel {
                 request_id,
@@ -338,7 +364,11 @@ impl InferenceWorker {
             reply: Some(reply_tx),
         })?;
         reply_rx.await.map_err(|_| {
-            ServiceError::new(StatusCode::SERVICE_UNAVAILABLE, "Inference worker stopped")
+            ServiceError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                self.failure_message()
+                    .unwrap_or_else(|| "Inference worker stopped".to_string()),
+            )
         })
     }
 
@@ -346,22 +376,59 @@ impl InferenceWorker {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.send_cmd(WorkerCommand::Health { reply: reply_tx })?;
         reply_rx.await.map_err(|_| {
-            ServiceError::new(StatusCode::SERVICE_UNAVAILABLE, "Inference worker stopped")
+            ServiceError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                self.failure_message()
+                    .unwrap_or_else(|| "Inference worker stopped".to_string()),
+            )
         })
     }
 
     pub async fn stop(&self) {
-        let accepting = self.control.lock().unwrap().accepting;
+        let accepting = self.lock_control().accepting;
         if accepting {
             let (reply_tx, reply_rx) = oneshot::channel();
             if self.send_cmd(WorkerCommand::Shutdown { reply: reply_tx }).is_ok() {
                 let _ = reply_rx.await;
             }
         }
-        let handle = self.control.lock().unwrap().thread.take();
+        let handle = self.lock_control().thread.take();
         if let Some(h) = handle {
             let _ = tokio::task::spawn_blocking(move || h.join()).await;
         }
+    }
+}
+
+fn format_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        format!("Inference worker panicked: {s}")
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        format!("Inference worker panicked: {s}")
+    } else {
+        "Inference worker panicked".to_string()
+    }
+}
+
+fn run_worker_thread<R, F>(
+    worker: Arc<InferenceWorker>,
+    engine_factory: F,
+    rx: Receiver<WorkerCommand>,
+    ready_tx: oneshot::Sender<Result<(), String>>,
+    max_pending: usize,
+) where
+    R: ModelRunner + 'static,
+    F: FnOnce() -> Result<LLMEngine<R>>,
+{
+    let worker_cleanup = Arc::clone(&worker);
+    let outcome = catch_unwind(AssertUnwindSafe(move || {
+        run_worker_loop(worker, engine_factory, rx, ready_tx, max_pending);
+    }));
+    if let Err(payload) = outcome {
+        let msg = format_panic_payload(payload);
+        tracing::error!("{msg}");
+        let mut g = worker_cleanup.lock_control();
+        g.accepting = false;
+        g.failure = Some(msg);
     }
 }
 
@@ -375,18 +442,31 @@ fn run_worker_loop<R, F>(
     R: ModelRunner + 'static,
     F: FnOnce() -> Result<LLMEngine<R>>,
 {
-    let mut engine = match engine_factory() {
-        Ok(e) => e,
-        Err(err) => {
+    let mut engine = match catch_unwind(AssertUnwindSafe(engine_factory)) {
+        Ok(Ok(mut e)) => {
+            // Align engine & scheduler monotonic clock with the worker's origin so
+            // queued_at / admitted_at / produced_at / emitted_at share one monotonic timebase.
+            let shared_clock: Arc<dyn Clock> = Arc::clone(&worker.clock) as Arc<dyn Clock>;
+            e.set_clock(shared_clock);
+            e
+        }
+        Ok(Err(err)) => {
             let msg = format!("{err:#}");
-            worker.control.lock().unwrap().failure = Some(msg.clone());
+            worker.lock_control().failure = Some(msg.clone());
+            let _ = ready_tx.send(Err(msg));
+            return;
+        }
+        Err(payload) => {
+            let msg = format_panic_payload(payload);
+            tracing::error!("{msg}");
+            worker.lock_control().failure = Some(msg.clone());
             let _ = ready_tx.send(Err(msg));
             return;
         }
     };
 
     {
-        worker.control.lock().unwrap().accepting = true;
+        worker.lock_control().accepting = true;
     }
     let _ = ready_tx.send(Ok(()));
 
@@ -428,7 +508,7 @@ fn run_worker_loop<R, F>(
             error,
         };
         let t1 = Instant::now();
-        let _ = req.events_tx.send(StreamItem::Done(done));
+        let _ = req.events_tx.try_send(StreamItem::Done(done));
         timings.event_s += t1.elapsed().as_secs_f64();
     };
 
@@ -463,6 +543,12 @@ fn run_worker_loop<R, F>(
                     events_tx,
                     reply,
                 } => {
+                    // Skip admission if client already disconnected while queued.
+                    if reply.is_closed() {
+                        continue;
+                    }
+                    let streaming = body.stream;
+                    let mut inserted_seq: Option<u64> = None;
                     let res = (|| -> Result<(), ServiceError> {
                         if requests.contains_key(&request_id) {
                             return Err(ServiceError::new(
@@ -486,13 +572,15 @@ fn run_worker_loop<R, F>(
                             .map_err(|e| {
                                 ServiceError::new(StatusCode::BAD_REQUEST, e.to_string())
                             })?;
+                        inserted_seq = Some(seq_id);
                         by_seq.insert(seq_id, request_id.clone());
                         requests.insert(
                             request_id.clone(),
                             ActiveRequest {
-                                request_id,
+                                request_id: request_id.clone(),
                                 generation_tag,
                                 seq_id,
+                                streaming,
                                 events_tx,
                                 decoder: TextAccumulator::new(),
                                 queued_at,
@@ -502,7 +590,14 @@ fn run_worker_loop<R, F>(
                         );
                         Ok(())
                     })();
-                    let _ = reply.send(res);
+                    if reply.send(res).is_err() {
+                        // Caller dropped reply_rx right as we admitted: roll back immediately.
+                        if let Some(seq_id) = inserted_seq {
+                            requests.remove(&request_id);
+                            by_seq.remove(&seq_id);
+                            engine.cancel_request(seq_id);
+                        }
+                    }
                 }
                 WorkerCommand::Cancel {
                     request_id,
@@ -573,14 +668,15 @@ fn run_worker_loop<R, F>(
         }
 
         if !requests.is_empty() && !stopping {
-            match engine.step_with_events() {
-                Ok(res) => {
+            let step_outcome = catch_unwind(AssertUnwindSafe(|| engine.step_with_events()));
+            match step_outcome {
+                Ok(Ok(res)) => {
                     steps += 1;
                     timings.scheduler_s += res.timings.scheduler_s;
                     timings.model_runner_s += res.timings.model_runner_s;
                     timings.postprocess_s += res.timings.postprocess_s;
 
-                    let admitted_ts = worker.now();
+                    let admitted_ts = res.scheduled_at;
                     for seq_id in res.scheduled {
                         if let Some(rid) = by_seq.get(&seq_id) {
                             if let Some(req) = requests.get_mut(rid) {
@@ -591,12 +687,13 @@ fn run_worker_loop<R, F>(
                         }
                     }
 
+                    let mut slow_or_closed: Vec<String> = Vec::new();
                     for tok in res.tokens {
                         let rid = match by_seq.get(&tok.seq_id).cloned() {
                             Some(r) => r,
                             None => continue,
                         };
-                        let produced_at = worker.now();
+                        let produced_at = tok.produced_at;
                         let finished_reason = tok.finish_reason.clone();
                         let should_finish = finished_reason.is_some();
 
@@ -613,16 +710,23 @@ fn run_worker_loop<R, F>(
                             timings.text_s += t0.elapsed().as_secs_f64();
                             generated_tokens += 1;
 
-                            let t1 = Instant::now();
-                            let _ = req.events_tx.send(StreamItem::Token(TokenStreamEvent {
-                                request_id: req.request_id.clone(),
-                                token_id: tok.token_id,
-                                text: delta,
-                                index: tok.index,
-                                produced_at,
-                                emitted_at: worker.now(),
-                            }));
-                            timings.event_s += t1.elapsed().as_secs_f64();
+                            if req.streaming {
+                                let t1 = Instant::now();
+                                let send_res = req.events_tx.try_send(StreamItem::Token(
+                                    TokenStreamEvent {
+                                        request_id: req.request_id.clone(),
+                                        token_id: tok.token_id,
+                                        text: delta,
+                                        index: tok.index,
+                                        produced_at,
+                                        emitted_at: worker.now(),
+                                    },
+                                ));
+                                timings.event_s += t1.elapsed().as_secs_f64();
+                                if send_res.is_err() && !should_finish {
+                                    slow_or_closed.push(rid.clone());
+                                }
+                            }
                         }
 
                         if let Some(reason) = finished_reason {
@@ -639,9 +743,30 @@ fn run_worker_loop<R, F>(
                             }
                         }
                     }
+
+                    for rid in slow_or_closed {
+                        if let Some(mut req) = requests.remove(&rid) {
+                            by_seq.remove(&req.seq_id);
+                            engine.cancel_request(req.seq_id);
+                            finish_request(
+                                &mut req,
+                                &engine,
+                                &mut timings,
+                                "cancelled",
+                                Some("Client stream closed or buffer overflowed".to_string()),
+                                worker.now(),
+                            );
+                        }
+                    }
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     let msg = format!("{err:#}");
+                    fatal_error = Some(msg);
+                    stopping = true;
+                }
+                Err(payload) => {
+                    let msg = format_panic_payload(payload);
+                    tracing::error!("{msg}");
                     fatal_error = Some(msg);
                     stopping = true;
                 }
@@ -650,7 +775,7 @@ fn run_worker_loop<R, F>(
     }
 
     {
-        let mut g = worker.control.lock().unwrap();
+        let mut g = worker.lock_control();
         g.accepting = false;
         if let Some(ref msg) = fatal_error {
             g.failure = Some(msg.clone());
@@ -726,6 +851,7 @@ async fn handle_generate(
         .clone()
         .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
     let stream = body.stream;
+    let queued_at = worker.now();
     let (tag, mut rx) = worker.submit(body, request_id.clone()).await?;
     let mut guard = CancelOnDrop {
         worker: Arc::clone(&worker),
@@ -735,7 +861,7 @@ async fn handle_generate(
     };
 
     if stream {
-        let sse_stream = async_stream(rx, guard);
+        let sse_stream = async_stream(rx, guard, queued_at);
         let mut resp = Sse::new(sse_stream).into_response();
         resp.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
@@ -757,31 +883,60 @@ async fn handle_generate(
     }
     Err(ServiceError::new(
         StatusCode::SERVICE_UNAVAILABLE,
-        "Inference worker terminated before completion",
+        worker
+            .failure_message()
+            .unwrap_or_else(|| "Inference worker terminated before completion".to_string()),
     ))
 }
 
 fn async_stream(
-    rx: mpsc::UnboundedReceiver<StreamItem>,
+    rx: mpsc::Receiver<StreamItem>,
     guard: CancelOnDrop,
+    queued_at: f64,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
-    futures_util::stream::unfold((rx, guard, false), |(mut rx, mut guard, done)| async move {
-        if done {
-            return None;
-        }
-        match rx.recv().await {
-            Some(StreamItem::Token(tok)) => {
-                let json = serde_json::to_string(&tok).unwrap_or_default();
-                let ev = Event::default().event("token").data(json);
-                Some((Ok(ev), (rx, guard, false)))
+    futures_util::stream::unfold(
+        (rx, guard, false),
+        move |(mut rx, mut guard, done)| async move {
+            if done {
+                return None;
             }
-            Some(StreamItem::Done(d)) => {
-                guard.armed = false;
-                let json = serde_json::to_string(&d).unwrap_or_default();
-                let ev = Event::default().event("done").data(json);
-                Some((Ok(ev), (rx, guard, true)))
+            match rx.recv().await {
+                Some(StreamItem::Token(tok)) => {
+                    let json = serde_json::to_string(&tok).unwrap_or_default();
+                    let ev = Event::default().event("token").data(json);
+                    Some((Ok(ev), (rx, guard, false)))
+                }
+                Some(StreamItem::Done(d)) => {
+                    guard.armed = false;
+                    let json = serde_json::to_string(&d).unwrap_or_default();
+                    let ev = Event::default().event("done").data(json);
+                    Some((Ok(ev), (rx, guard, true)))
+                }
+                None => {
+                    // Worker died or panicked before emitting Done: report a structured error event.
+                    guard.armed = false;
+                    let err_msg = guard.worker.failure_message().unwrap_or_else(|| {
+                        "Inference worker terminated unexpectedly".to_string()
+                    });
+                    let err_done = DoneEvent {
+                        request_id: guard.request_id.clone(),
+                        token_ids: Vec::new(),
+                        text: String::new(),
+                        text_delta: String::new(),
+                        finish_reason: "error".to_string(),
+                        timing: RequestTiming {
+                            queued_at,
+                            admitted_at: None,
+                            first_token: None,
+                            finished_at: guard.worker.now(),
+                        },
+                        error: Some(err_msg),
+                    };
+                    let json = serde_json::to_string(&err_done).unwrap_or_default();
+                    let ev = Event::default().event("done").data(json);
+                    Some((Ok(ev), (rx, guard, true)))
+                }
             }
-            None => None,
-        }
-    })
+        },
+    )
 }

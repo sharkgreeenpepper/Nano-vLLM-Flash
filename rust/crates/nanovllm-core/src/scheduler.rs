@@ -186,6 +186,10 @@ impl Scheduler {
         s
     }
 
+    pub fn set_clock(&mut self, clock: Arc<dyn Clock>) {
+        self.clock = clock;
+    }
+
     pub fn reset_stats(&mut self) {
         self.decode_streak = 0;
         self.stats = SchedulerStats::default();
@@ -255,8 +259,8 @@ impl Scheduler {
         } else {
             return false;
         }
-        if let Some(seq) = self.sequences.get_mut(&seq_id) {
-            self.block_manager.deallocate(seq);
+        if let Some(mut seq) = self.sequences.remove(&seq_id) {
+            self.block_manager.deallocate(&mut seq);
             seq.status = SequenceStatus::Finished;
         }
         self.last_token_at.remove(&seq_id);
@@ -378,7 +382,11 @@ impl Scheduler {
             .iter()
             .map(|id| {
                 let s = &self.sequences[id];
-                let first = self.first_token_at[id];
+                let first = self
+                    .first_token_at
+                    .get(id)
+                    .copied()
+                    .unwrap_or(self.step_started_at);
                 self.target_tpot_s * (s.num_completion_tokens() as f64)
                     - (self.step_started_at - first)
             })

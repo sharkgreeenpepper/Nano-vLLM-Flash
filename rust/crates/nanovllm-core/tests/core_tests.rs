@@ -645,13 +645,14 @@ fn test_admission_leaves_space_for_new_decoder_first_append() {
     }
 }
 
-// ---------- Zero-copy SHM IPC test ----------
+// ---------- Zero-copy SHM IPC & regression tests ----------
 
 #[test]
 fn test_shm_ipc_roundtrip() {
-    let name = format!("nanovllm-test-{}", std::process::id());
+    let name = format!("nanovllm-test-rt-{}", std::process::id());
     let mut master = ShmChannel::create(&name, 2).unwrap();
     let mut worker = ShmChannel::open(&name, 1, 2).unwrap();
+    master.unlink_now();
 
     let payload = TpBatchPayload {
         kind: TpCommandKind::RunPrefill,
@@ -682,4 +683,118 @@ fn test_shm_ipc_roundtrip() {
     let (got, exit) = worker_handle.join().unwrap();
     assert_eq!(got, payload);
     assert_eq!(exit.kind, TpCommandKind::Exit);
+}
+
+#[test]
+fn test_shm_ipc_bounds_and_abort() {
+    let name = format!("nanovllm-test-abort-{}", std::process::id());
+    let master = ShmChannel::create(&name, 2).unwrap();
+    // Invalid rank / world_size must be rejected before mmap/indexing.
+    assert!(ShmChannel::open(&name, 0, 2).is_err());
+    assert!(ShmChannel::open(&name, 2, 2).is_err());
+    assert!(ShmChannel::open(&name, 8, 8).is_err());
+    assert!(ShmChannel::open(&name, 1, 9).is_err());
+
+    let mut worker = ShmChannel::open(&name, 1, 2).unwrap();
+    let h = std::thread::spawn(move || worker.recv());
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    master.signal_abort();
+    assert!(h.join().unwrap().is_err());
+}
+
+#[test]
+fn test_scheduler_cancel_reclaims_sequences_and_blocks() {
+    let config = Config::for_test();
+    let mut scheduler = Scheduler::new(&config);
+    let waiting_id = scheduler
+        .add(Sequence::new(
+            vec![1, 2, 3, 4],
+            SamplingParams::new(0.0, 4, false).unwrap(),
+            4,
+        ))
+        .unwrap();
+    let running_id = scheduler
+        .add(Sequence::new(
+            vec![5, 6, 7, 8],
+            SamplingParams::new(0.0, 4, false).unwrap(),
+            4,
+        ))
+        .unwrap();
+
+    // Schedule both into running
+    finish_step(&mut scheduler, Some(true));
+    assert_eq!(scheduler.sequences.len(), 2);
+    assert!(!scheduler.block_manager.used_block_ids.is_empty());
+
+    // Add a third that stays waiting
+    let third_id = scheduler
+        .add(Sequence::new(
+            vec![9, 10],
+            SamplingParams::new(0.0, 4, false).unwrap(),
+            4,
+        ))
+        .unwrap();
+
+    assert!(scheduler.cancel(third_id));
+    assert!(scheduler.seq(third_id).is_none());
+    assert!(scheduler.cancel(waiting_id));
+    assert!(scheduler.seq(waiting_id).is_none());
+    assert!(scheduler.cancel(running_id));
+    assert!(scheduler.seq(running_id).is_none());
+    assert!(!scheduler.cancel(running_id));
+
+    assert!(scheduler.sequences.is_empty());
+    assert!(scheduler.block_manager.used_block_ids.is_empty());
+    assert_eq!(
+        scheduler.block_manager.free_block_ids.len(),
+        scheduler.block_manager.blocks.len()
+    );
+    assert_eq!(scheduler.stats.cancellations, 3);
+}
+
+#[test]
+fn test_tpot_slack_no_panic_after_reset_stats() {
+    let mut config = Config::for_test();
+    config.scheduler_policy = SchedulerPolicy::AdaptiveV2;
+    let clock = Arc::new(ManualClock::new(0.0));
+    let mut scheduler = Scheduler::with_clock(&config, clock.clone());
+    scheduler
+        .add(Sequence::new(
+            vec![1, 2],
+            SamplingParams::new(0.0, 10, false).unwrap(),
+            4,
+        ))
+        .unwrap();
+    step_with_clock(&mut scheduler, &clock, 0.01);
+    scheduler.reset_stats();
+    scheduler.step_started_at = clock.now();
+    // Previously panicked indexing `self.first_token_at[id]`.
+    let slack = scheduler.tpot_slack();
+    assert!(slack.is_finite());
+}
+
+#[test]
+fn test_config_validation_non_finite_and_empty_rope_parameters() {
+    let mut cfg = Config::for_test();
+    cfg.target_tpot_s = f64::NAN;
+    assert!(cfg.validate_common().is_err());
+
+    let mut cfg = Config::for_test();
+    cfg.prefill_max_wait_s = f64::INFINITY;
+    assert!(cfg.validate_common().is_err());
+
+    let mut cfg = Config::for_test();
+    cfg.gpu_memory_utilization = f64::NAN;
+    assert!(cfg.validate_common().is_err());
+
+    // Empty rope_parameters: {} must not shadow rope_scaling (matching Python truthiness).
+    let mut cfg = Config::for_test();
+    cfg.hf_config.rope_parameters = Some(serde_json::json!({}));
+    cfg.hf_config.rope_scaling = Some(serde_json::json!({"type": "yarn", "factor": 2.0}));
+    assert!(cfg.validate_common().is_err());
+
+    let mut cfg = Config::for_test();
+    cfg.hf_config.rope_parameters = Some(serde_json::json!({}));
+    cfg.hf_config.rope_scaling = Some(serde_json::json!({"rope_theta": 500000.0}));
+    assert_eq!(cfg.hf_config.resolved_rope_theta(), 500000.0);
 }

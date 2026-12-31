@@ -60,15 +60,19 @@ pub struct CudaModelRunner {
     pub world_size: usize,
     pub block_size: usize,
     pub weight_load_report: WeightLoadReport,
-    stream: CudaStream,
-    cublas: CublasLt,
-    nccl: Option<NcclComm>,
-    shm: Option<ShmChannel>,
-    model: QwenModel,
-    kv_cache: KvCache,
+    // Field declaration order defines Rust's Drop order:
+    // destroy CUDA graphs and pinned/device metadata buffers BEFORE kv_cache/model,
+    // and destroy those BEFORE nccl/cublas/stream, keeping shm last.
     graph_state: Option<GraphState>,
     meta: MetadataBuffers,
+    kv_cache: KvCache,
+    model: QwenModel,
+    nccl: Option<NcclComm>,
+    cublas: CublasLt,
+    stream: CudaStream,
+    shm: Option<ShmChannel>,
     step_counter: u64,
+    exited: bool,
 }
 
 impl CudaModelRunner {
@@ -106,7 +110,7 @@ impl CudaModelRunner {
             &stream,
         )?;
 
-        let meta = MetadataBuffers {
+        let mut meta = MetadataBuffers {
             h_input_ids: PinnedBuf::alloc(max_tokens)?,
             h_positions: PinnedBuf::alloc(max_tokens)?,
             h_slot_mapping: PinnedBuf::alloc(max_tokens)?,
@@ -142,7 +146,7 @@ impl CudaModelRunner {
                 })
                 .collect();
             let refs: Vec<&Sequence> = warmup_seqs.iter().collect();
-            Self::run_warmup_prefill(&model, &meta, &refs, &cublas, nccl.as_ref(), &stream)?;
+            Self::run_warmup_prefill(&model, &mut meta, &refs, &cublas, nccl.as_ref(), &stream)?;
             stream.synchronize()?;
             warmup_seqs.clear();
         }
@@ -167,7 +171,22 @@ impl CudaModelRunner {
         // Reserve a small cushion for CUDA Graph pools & driver workspace (~128 MiB)
         let cushion = 128 * 1024 * 1024usize;
         let available_bytes = budget_bytes.saturating_sub(used_bytes.saturating_add(cushion));
-        let available_blocks = available_bytes / block_bytes;
+        let mut available_blocks = available_bytes / block_bytes;
+
+        // Synchronize minimum KV cache capacity across all TP ranks so every rank allocates
+        // an identical number of KV blocks and agrees on OOM errors without deadlocking.
+        if let Some(ref comm) = nccl {
+            let mut h_cap = PinnedBuf::<i64>::alloc(1)?;
+            h_cap.as_mut_slice()[0] = available_blocks as i64;
+            let d_cap = DeviceBuf::alloc(std::mem::size_of::<i64>())?;
+            unsafe {
+                h_cap.copy_to_device_async(1, &d_cap, &stream)?;
+                comm.all_reduce_min_i64(d_cap.as_mut_ptr::<i64>(), 1, &stream)?;
+                h_cap.copy_from_device_async(1, &d_cap, &stream)?;
+            }
+            stream.synchronize()?;
+            available_blocks = h_cap.as_slice()[0].max(0) as usize;
+        }
 
         if config.num_kvcache_blocks == -1 {
             config.num_kvcache_blocks = available_blocks as isize;
@@ -213,38 +232,51 @@ impl CudaModelRunner {
             rank,
             world_size,
             weight_load_report,
-            stream,
-            cublas,
-            nccl,
-            shm,
-            model,
-            kv_cache,
             graph_state,
             meta,
+            kv_cache,
+            model,
+            nccl,
+            cublas,
+            stream,
+            shm,
             step_counter: 0,
+            exited: false,
         })
+    }
+
+    pub fn unlink_shm_early(&mut self) {
+        if let Some(ref mut shm) = self.shm {
+            shm.unlink_now();
+        }
     }
 
     fn run_warmup_prefill(
         model: &QwenModel,
-        meta: &MetadataBuffers,
+        meta: &mut MetadataBuffers,
         seqs: &[&Sequence],
         cublas: &CublasLt,
         nccl: Option<&NcclComm>,
         stream: &CudaStream,
     ) -> Result<()> {
         let mut total_q = 0usize;
-        let mut cu_q = vec![0i32];
-        for s in seqs {
+        meta.h_cu_seqlens_q.as_mut_slice()[0] = 0;
+        meta.h_cu_seqlens_k.as_mut_slice()[0] = 0;
+        for (i, s) in seqs.iter().enumerate() {
             total_q += s.num_scheduled_tokens;
-            cu_q.push(total_q as i32);
+            meta.h_cu_seqlens_q.as_mut_slice()[i + 1] = total_q as i32;
+            meta.h_cu_seqlens_k.as_mut_slice()[i + 1] = total_q as i32;
         }
         meta.d_input_ids.memset_async(0, stream)?;
         meta.d_positions.memset_async(0, stream)?;
-        let cu_bytes =
-            unsafe { std::slice::from_raw_parts(cu_q.as_ptr() as *const u8, cu_q.len() * 4) };
-        meta.d_cu_seqlens_q.copy_from_host_async(cu_bytes, stream)?;
-        meta.d_cu_seqlens_k.copy_from_host_async(cu_bytes, stream)?;
+        // SAFETY: `meta.h_cu_seqlens_{q,k}` are persistent pinned buffers that outlive the
+        // caller's `stream.synchronize()`.
+        unsafe {
+            meta.h_cu_seqlens_q
+                .copy_to_device_async(seqs.len() + 1, &meta.d_cu_seqlens_q, stream)?;
+            meta.h_cu_seqlens_k
+                .copy_to_device_async(seqs.len() + 1, &meta.d_cu_seqlens_k, stream)?;
+        }
 
         let ctx = AttentionContext {
             is_prefill: true,
@@ -399,29 +431,35 @@ impl CudaModelRunner {
             self.meta.h_cu_seqlens_k.as_mut_slice()[..=num_seqs]
                 .copy_from_slice(&payload.cu_seqlens_k);
 
-            self.meta
-                .h_input_ids
-                .copy_to_device_async(num_tokens, &self.meta.d_input_ids, &self.stream)?;
-            self.meta
-                .h_positions
-                .copy_to_device_async(num_tokens, &self.meta.d_positions, &self.stream)?;
-            self.meta
-                .h_slot_mapping
-                .copy_to_device_async(num_tokens, &self.meta.d_slot_mapping, &self.stream)?;
-            self.meta
-                .h_cu_seqlens_q
-                .copy_to_device_async(num_seqs + 1, &self.meta.d_cu_seqlens_q, &self.stream)?;
-            self.meta
-                .h_cu_seqlens_k
-                .copy_to_device_async(num_seqs + 1, &self.meta.d_cu_seqlens_k, &self.stream)?;
+            unsafe {
+                self.meta
+                    .h_input_ids
+                    .copy_to_device_async(num_tokens, &self.meta.d_input_ids, &self.stream)?;
+                self.meta
+                    .h_positions
+                    .copy_to_device_async(num_tokens, &self.meta.d_positions, &self.stream)?;
+                self.meta
+                    .h_slot_mapping
+                    .copy_to_device_async(num_tokens, &self.meta.d_slot_mapping, &self.stream)?;
+                self.meta
+                    .h_cu_seqlens_q
+                    .copy_to_device_async(num_seqs + 1, &self.meta.d_cu_seqlens_q, &self.stream)?;
+                self.meta
+                    .h_cu_seqlens_k
+                    .copy_to_device_async(num_seqs + 1, &self.meta.d_cu_seqlens_k, &self.stream)?;
+            }
 
             let bt_ptr = if !payload.block_tables.is_empty() {
                 let bt_len = payload.block_tables.len();
                 self.meta.h_block_tables.as_mut_slice()[..bt_len]
                     .copy_from_slice(&payload.block_tables);
-                self.meta
-                    .h_block_tables
-                    .copy_to_device_async(bt_len, &self.meta.d_block_tables, &self.stream)?;
+                unsafe {
+                    self.meta.h_block_tables.copy_to_device_async(
+                        bt_len,
+                        &self.meta.d_block_tables,
+                        &self.stream,
+                    )?;
+                }
                 self.meta.d_block_tables.as_ptr::<i32>()
             } else {
                 ptr::null()
@@ -482,21 +520,25 @@ impl CudaModelRunner {
                 "reset graph context_lens",
             )?;
 
-            self.meta
-                .h_input_ids
-                .copy_to_device_async(num_tokens, &gs.input_ids, &self.stream)?;
-            self.meta
-                .h_positions
-                .copy_to_device_async(num_tokens, &gs.positions, &self.stream)?;
-            self.meta
-                .h_slot_mapping
-                .copy_to_device_async(num_tokens, &gs.slot_mapping, &self.stream)?;
-            self.meta
-                .h_context_lens
-                .copy_to_device_async(num_seqs, &gs.context_lens, &self.stream)?;
-            self.meta
-                .h_block_tables
-                .copy_to_device_async(bt_len, &self.meta.d_block_tables, &self.stream)?;
+            unsafe {
+                self.meta
+                    .h_input_ids
+                    .copy_to_device_async(num_tokens, &gs.input_ids, &self.stream)?;
+                self.meta
+                    .h_positions
+                    .copy_to_device_async(num_tokens, &gs.positions, &self.stream)?;
+                self.meta
+                    .h_slot_mapping
+                    .copy_to_device_async(num_tokens, &gs.slot_mapping, &self.stream)?;
+                self.meta
+                    .h_context_lens
+                    .copy_to_device_async(num_seqs, &gs.context_lens, &self.stream)?;
+                self.meta.h_block_tables.copy_to_device_async(
+                    bt_len,
+                    &self.meta.d_block_tables,
+                    &self.stream,
+                )?;
+            }
             check(
                 unsafe {
                     nv_copy_2d_i32(
@@ -520,21 +562,25 @@ impl CudaModelRunner {
             let bt_len = payload.block_tables.len();
             self.meta.h_block_tables.as_mut_slice()[..bt_len].copy_from_slice(&payload.block_tables);
 
-            self.meta
-                .h_input_ids
-                .copy_to_device_async(num_tokens, &self.meta.d_input_ids, &self.stream)?;
-            self.meta
-                .h_positions
-                .copy_to_device_async(num_tokens, &self.meta.d_positions, &self.stream)?;
-            self.meta
-                .h_slot_mapping
-                .copy_to_device_async(num_tokens, &self.meta.d_slot_mapping, &self.stream)?;
-            self.meta
-                .h_context_lens
-                .copy_to_device_async(num_seqs, &self.meta.d_context_lens, &self.stream)?;
-            self.meta
-                .h_block_tables
-                .copy_to_device_async(bt_len, &self.meta.d_block_tables, &self.stream)?;
+            unsafe {
+                self.meta
+                    .h_input_ids
+                    .copy_to_device_async(num_tokens, &self.meta.d_input_ids, &self.stream)?;
+                self.meta
+                    .h_positions
+                    .copy_to_device_async(num_tokens, &self.meta.d_positions, &self.stream)?;
+                self.meta
+                    .h_slot_mapping
+                    .copy_to_device_async(num_tokens, &self.meta.d_slot_mapping, &self.stream)?;
+                self.meta
+                    .h_context_lens
+                    .copy_to_device_async(num_seqs, &self.meta.d_context_lens, &self.stream)?;
+                self.meta.h_block_tables.copy_to_device_async(
+                    bt_len,
+                    &self.meta.d_block_tables,
+                    &self.stream,
+                )?;
+            }
 
             let ctx = AttentionContext {
                 is_prefill: false,
@@ -580,11 +626,13 @@ impl CudaModelRunner {
             let temp_ptr = match temperatures {
                 Some(temps) => {
                     self.meta.h_temperatures.as_mut_slice()[..num_seqs].copy_from_slice(temps);
-                    self.meta.h_temperatures.copy_to_device_async(
-                        num_seqs,
-                        &self.meta.d_temperatures,
-                        &self.stream,
-                    )?;
+                    unsafe {
+                        self.meta.h_temperatures.copy_to_device_async(
+                            num_seqs,
+                            &self.meta.d_temperatures,
+                            &self.stream,
+                        )?;
+                    }
                     self.meta.d_temperatures.as_ptr::<f32>()
                 }
                 None => ptr::null(),
@@ -606,9 +654,11 @@ impl CudaModelRunner {
                 },
                 "nv_sample_bf16",
             )?;
-            self.meta
-                .h_sampled
-                .copy_from_device_async(num_seqs, &self.meta.d_sampled, &self.stream)?;
+            unsafe {
+                self.meta
+                    .h_sampled
+                    .copy_from_device_async(num_seqs, &self.meta.d_sampled, &self.stream)?;
+            }
             self.stream.synchronize()?;
             let out: Vec<u32> = self.meta.h_sampled.as_slice()[..num_seqs]
                 .iter()
@@ -737,30 +787,51 @@ impl CudaModelRunner {
     }
 
     /// Run TP worker loop for ranks `1..world_size` until Rank 0 sends `TpCommandKind::Exit`.
-    pub fn run_tp_worker_loop(&mut self) -> Result<()> {
+    pub fn run_tp_worker_loop(&mut self, expected_parent_pid: Option<u32>) -> Result<()> {
         assert!(self.rank > 0, "run_tp_worker_loop is only for worker ranks");
+        let parent_pid = expected_parent_pid.unwrap_or_else(|| unsafe { libc::getppid() as u32 });
         loop {
             let payload = self
                 .shm
                 .as_mut()
                 .expect("Worker missing SHM channel")
-                .recv()?;
-            self.shm.as_ref().unwrap().ack();
+                .recv_with_check(|| {
+                    let cur_ppid = unsafe { libc::getppid() as u32 };
+                    if cur_ppid != parent_pid {
+                        bail!("Parent rank 0 process ({parent_pid}) exited unexpectedly");
+                    }
+                    Ok(())
+                })?;
             if payload.kind == TpCommandKind::Exit {
+                self.shm.as_ref().unwrap().ack();
                 break;
             }
-            let _ = self.execute_payload(&payload, None)?;
+            if let Err(err) = self.execute_payload(&payload, None) {
+                if let Some(ref shm) = self.shm {
+                    shm.signal_abort();
+                }
+                return Err(err);
+            }
+            // Acknowledge AFTER execution completes so Rank 0 observes worker failures/exits
+            // before starting the next generation.
+            self.shm.as_ref().unwrap().ack();
         }
         self.exit()
     }
-}
 
-impl ModelRunner for CudaModelRunner {
-    fn run(&mut self, seqs: &[&Sequence], is_prefill: bool) -> Result<Vec<u32>> {
+    pub fn run_with_peer_check<F>(
+        &mut self,
+        seqs: &[&Sequence],
+        is_prefill: bool,
+        check_peers: F,
+    ) -> Result<Vec<u32>>
+    where
+        F: FnMut() -> Result<()>,
+    {
         let payload = self.build_payload(seqs, is_prefill);
         if self.world_size > 1 && self.rank == 0 {
             if let Some(ref mut shm) = self.shm {
-                shm.broadcast(&payload)?;
+                shm.broadcast_with_check(&payload, check_peers)?;
             }
         }
         let all_greedy = seqs.iter().all(|s| s.temperature == 0.0);
@@ -769,16 +840,49 @@ impl ModelRunner for CudaModelRunner {
         } else {
             None
         };
-        self.execute_payload(&payload, temps.as_deref())
+        let res = self.execute_payload(&payload, temps.as_deref());
+        if res.is_err() && self.world_size > 1 {
+            if let Some(ref shm) = self.shm {
+                shm.signal_abort();
+            }
+        }
+        res
+    }
+}
+
+impl ModelRunner for CudaModelRunner {
+    fn run(&mut self, seqs: &[&Sequence], is_prefill: bool) -> Result<Vec<u32>> {
+        self.run_with_peer_check(seqs, is_prefill, || Ok(()))
     }
 
     fn exit(&mut self) -> Result<()> {
+        if self.exited {
+            return Ok(());
+        }
+        self.exited = true;
         if self.world_size > 1 && self.rank == 0 {
             if let Some(ref mut shm) = self.shm {
                 let _ = shm.broadcast(&TpBatchPayload::exit());
             }
         }
+        let _ = self.stream.synchronize();
         self.graph_state.take();
         check(unsafe { nv_device_synchronize() }, "nv_device_synchronize")
+    }
+}
+
+impl Drop for CudaModelRunner {
+    fn drop(&mut self) {
+        if !self.exited {
+            if self.world_size > 1 {
+                if let Some(ref shm) = self.shm {
+                    shm.signal_abort();
+                }
+            }
+            let _ = self.stream.synchronize();
+            self.graph_state.take();
+            let _ = unsafe { nv_device_synchronize() };
+            self.exited = true;
+        }
     }
 }

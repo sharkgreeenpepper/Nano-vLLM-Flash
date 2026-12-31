@@ -137,12 +137,18 @@ impl HfConfig {
         self.model_type == "qwen3"
     }
 
-    pub fn resolved_rope_theta(&self) -> f64 {
-        let rope = self
-            .rope_parameters
+    pub fn effective_rope_config(&self) -> Option<&serde_json::Map<String, serde_json::Value>> {
+        fn non_empty(v: &serde_json::Value) -> Option<&serde_json::Map<String, serde_json::Value>> {
+            v.as_object().filter(|m| !m.is_empty())
+        }
+        self.rope_parameters
             .as_ref()
-            .or(self.rope_scaling.as_ref());
-        if let Some(obj) = rope.and_then(|v| v.as_object()) {
+            .and_then(non_empty)
+            .or_else(|| self.rope_scaling.as_ref().and_then(non_empty))
+    }
+
+    pub fn resolved_rope_theta(&self) -> f64 {
+        if let Some(obj) = self.effective_rope_config() {
             if let Some(theta) = obj.get("rope_theta").and_then(|v| v.as_f64()) {
                 return theta;
             }
@@ -224,11 +230,7 @@ impl Config {
             bail!("Model path is not a directory: {}", model.display());
         }
         let hf_config = HfConfig::from_model_dir(&model)?;
-        let eos = hf_config
-            .eos_token_id
-            .as_ref()
-            .map(EosTokenId::primary)
-            .unwrap_or(-1);
+        // Default to -1 so tokenizer.eos_token_id takes precedence over config.json (matching Python).
         let mut cfg = Self {
             model,
             max_num_batched_tokens: 16384,
@@ -238,7 +240,7 @@ impl Config {
             tensor_parallel_size: 1,
             enforce_eager: false,
             hf_config,
-            eos,
+            eos: -1,
             kvcache_block_size: 256,
             num_kvcache_blocks: -1,
             kv_allocation: KvAllocation::Full,
@@ -301,9 +303,8 @@ impl Config {
         {
             bail!("Sliding/hybrid attention is not implemented");
         }
-        let rope = hf.rope_parameters.as_ref().or(hf.rope_scaling.as_ref());
-        let rope_type = rope
-            .and_then(|v| v.as_object())
+        let rope_type = hf
+            .effective_rope_config()
             .and_then(|o| o.get("rope_type").or_else(|| o.get("type")))
             .and_then(|v| v.as_str())
             .unwrap_or("default");
@@ -313,7 +314,10 @@ impl Config {
         if self.max_num_batched_tokens < 1 || self.max_num_seqs < 1 || self.max_model_len < 1 {
             bail!("Token, sequence and context limits must be positive");
         }
-        if !(self.gpu_memory_utilization > 0.0 && self.gpu_memory_utilization <= 1.0) {
+        if !(self.gpu_memory_utilization.is_finite()
+            && self.gpu_memory_utilization > 0.0
+            && self.gpu_memory_utilization <= 1.0)
+        {
             bail!("gpu_memory_utilization must be in (0, 1]");
         }
         if self.num_kvcache_blocks != -1 && self.num_kvcache_blocks < 1 {
@@ -322,8 +326,12 @@ impl Config {
         if self.max_consecutive_decodes < 1 || self.decode_prefill_token_budget < 1 {
             bail!("Decode limit and token budget must be positive");
         }
-        if self.target_tpot_s <= 0.0 || self.prefill_max_wait_s <= 0.0 {
-            bail!("TPOT target and prefill wait bound must be positive");
+        if !self.target_tpot_s.is_finite()
+            || self.target_tpot_s <= 0.0
+            || !self.prefill_max_wait_s.is_finite()
+            || self.prefill_max_wait_s <= 0.0
+        {
+            bail!("TPOT target and prefill wait bound must be finite and positive");
         }
         if self.adaptive_chunk_sizes.is_empty() || self.adaptive_chunk_sizes.iter().any(|&n| n == 0)
         {

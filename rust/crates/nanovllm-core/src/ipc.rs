@@ -7,7 +7,7 @@
 use anyhow::{bail, Context, Result};
 use std::ffi::CString;
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub const SHM_MAGIC: u64 = 0x4E56_4C4C_4D5F_4950; // "NVLLM_IP"
 pub const MAX_TP_RANKS: usize = 8;
@@ -21,18 +21,20 @@ pub enum TpCommandKind {
     Exit = 3,
 }
 
+/// Shared memory header using exclusively atomic fields so all processes access it
+/// exclusively via shared `&ShmHeader` references (avoiding `&mut` aliasing UB).
 #[repr(C)]
 struct ShmHeader {
-    magic: u64,
+    magic: AtomicU64,
     generation: AtomicU64,
-    cmd_kind: u32,
-    num_seqs: u32,
-    num_tokens: u32,
-    max_seqlen_q: u32,
-    max_seqlen_k: u32,
-    max_blocks_per_seq: u32,
-    payload_bytes: u32,
-    _pad: u32,
+    abort_flag: AtomicU32,
+    cmd_kind: AtomicU32,
+    num_seqs: AtomicU32,
+    num_tokens: AtomicU32,
+    max_seqlen_q: AtomicU32,
+    max_seqlen_k: AtomicU32,
+    max_blocks_per_seq: AtomicU32,
+    payload_bytes: AtomicU32,
     worker_done: [AtomicU64; MAX_TP_RANKS],
 }
 
@@ -85,7 +87,10 @@ impl TpBatchPayload {
         };
         let write_i64_slice = |buf: &mut [u8], pos: &mut usize, slice: &[i64]| -> Result<()> {
             write_u32(buf, pos, slice.len() as u32)?;
-            let bytes = slice.len() * 8;
+            let bytes = slice
+                .len()
+                .checked_mul(8)
+                .ok_or_else(|| anyhow::anyhow!("TP SHM payload overflow"))?;
             if *pos + bytes > buf.len() {
                 bail!("TP SHM payload overflow");
             }
@@ -97,7 +102,10 @@ impl TpBatchPayload {
         };
         let write_i32_slice = |buf: &mut [u8], pos: &mut usize, slice: &[i32]| -> Result<()> {
             write_u32(buf, pos, slice.len() as u32)?;
-            let bytes = slice.len() * 4;
+            let bytes = slice
+                .len()
+                .checked_mul(4)
+                .ok_or_else(|| anyhow::anyhow!("TP SHM payload overflow"))?;
             if *pos + bytes > buf.len() {
                 bail!("TP SHM payload overflow");
             }
@@ -129,7 +137,9 @@ impl TpBatchPayload {
         };
         let read_i64_vec = |buf: &[u8], pos: &mut usize| -> Result<Vec<i64>> {
             let len = read_u32(buf, pos)? as usize;
-            let bytes = len * 8;
+            let bytes = len
+                .checked_mul(8)
+                .ok_or_else(|| anyhow::anyhow!("TP SHM payload truncated"))?;
             if *pos + bytes > buf.len() {
                 bail!("TP SHM payload truncated");
             }
@@ -142,7 +152,9 @@ impl TpBatchPayload {
         };
         let read_i32_vec = |buf: &[u8], pos: &mut usize| -> Result<Vec<i32>> {
             let len = read_u32(buf, pos)? as usize;
-            let bytes = len * 4;
+            let bytes = len
+                .checked_mul(4)
+                .ok_or_else(|| anyhow::anyhow!("TP SHM payload truncated"))?;
             if *pos + bytes > buf.len() {
                 bail!("TP SHM payload truncated");
             }
@@ -154,7 +166,7 @@ impl TpBatchPayload {
             Ok(out)
         };
 
-        let kind = match hdr.cmd_kind {
+        let kind = match hdr.cmd_kind.load(Ordering::Relaxed) {
             1 => TpCommandKind::RunPrefill,
             2 => TpCommandKind::RunDecode,
             3 => TpCommandKind::Exit,
@@ -171,11 +183,11 @@ impl TpBatchPayload {
 
         Ok(Self {
             kind,
-            num_seqs: hdr.num_seqs,
-            num_tokens: hdr.num_tokens,
-            max_seqlen_q: hdr.max_seqlen_q,
-            max_seqlen_k: hdr.max_seqlen_k,
-            max_blocks_per_seq: hdr.max_blocks_per_seq,
+            num_seqs: hdr.num_seqs.load(Ordering::Relaxed),
+            num_tokens: hdr.num_tokens.load(Ordering::Relaxed),
+            max_seqlen_q: hdr.max_seqlen_q.load(Ordering::Relaxed),
+            max_seqlen_k: hdr.max_seqlen_k.load(Ordering::Relaxed),
+            max_blocks_per_seq: hdr.max_blocks_per_seq.load(Ordering::Relaxed),
             input_ids,
             positions,
             slot_mapping,
@@ -192,6 +204,7 @@ pub struct ShmChannel {
     ptr: *mut u8,
     size: usize,
     owner: bool,
+    unlinked: bool,
     rank: usize,
     world_size: usize,
     last_gen: u64,
@@ -213,7 +226,6 @@ impl ShmChannel {
         let size = std::mem::size_of::<ShmHeader>() + SHM_CAPACITY_BYTES;
 
         let fd = unsafe {
-            libc::shm_unlink(c_name.as_ptr());
             libc::shm_open(
                 c_name.as_ptr(),
                 libc::O_CREAT | libc::O_RDWR | libc::O_EXCL,
@@ -251,14 +263,15 @@ impl ShmChannel {
         }
         unsafe {
             ptr::write_bytes(ptr as *mut u8, 0, std::mem::size_of::<ShmHeader>());
-            let hdr = &mut *(ptr as *mut ShmHeader);
-            hdr.magic = SHM_MAGIC;
+            let hdr = &*(ptr as *const ShmHeader);
+            hdr.magic.store(SHM_MAGIC, Ordering::Release);
         }
         Ok(Self {
             name: c_name,
             ptr: ptr as *mut u8,
             size,
             owner: true,
+            unlinked: false,
             rank: 0,
             world_size,
             last_gen: 0,
@@ -266,6 +279,12 @@ impl ShmChannel {
     }
 
     pub fn open(name: &str, rank: usize, world_size: usize) -> Result<Self> {
+        if !(1..=MAX_TP_RANKS).contains(&world_size) {
+            bail!("world_size must be in 1..={MAX_TP_RANKS} (got {world_size})");
+        }
+        if rank == 0 || rank >= world_size {
+            bail!("worker rank must be in 1..{world_size} (got {rank})");
+        }
         let shm_name = if name.starts_with('/') {
             name.to_string()
         } else {
@@ -278,6 +297,20 @@ impl ShmChannel {
         if fd < 0 {
             bail!("shm_open failed: {}", std::io::Error::last_os_error());
         }
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } < 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            bail!("fstat on SHM fd failed: {err}");
+        }
+        if (st.st_size as usize) < size {
+            unsafe { libc::close(fd) };
+            bail!(
+                "SHM segment too small: got {} bytes, expected at least {size} bytes",
+                st.st_size
+            );
+        }
+
         let ptr = unsafe {
             libc::mmap(
                 ptr::null_mut(),
@@ -292,7 +325,7 @@ impl ShmChannel {
         if ptr == libc::MAP_FAILED {
             bail!("mmap failed: {}", std::io::Error::last_os_error());
         }
-        let magic = unsafe { (*(ptr as *const ShmHeader)).magic };
+        let magic = unsafe { (&*(ptr as *const ShmHeader)).magic.load(Ordering::Acquire) };
         if magic != SHM_MAGIC {
             unsafe { libc::munmap(ptr, size) };
             bail!("Invalid SHM magic");
@@ -302,18 +335,35 @@ impl ShmChannel {
             ptr: ptr as *mut u8,
             size,
             owner: false,
+            unlinked: false,
             rank,
             world_size,
             last_gen: 0,
         })
     }
 
-    fn header(&self) -> &ShmHeader {
-        unsafe { &*(self.ptr as *const ShmHeader) }
+    /// Unlink the POSIX SHM name early (after all workers have mapped it) so `/dev/shm`
+    /// never leaks even if processes are SIGKILLed.
+    pub fn unlink_now(&mut self) {
+        if self.owner && !self.unlinked {
+            unsafe {
+                libc::shm_unlink(self.name.as_ptr());
+            }
+            self.unlinked = true;
+        }
     }
 
-    fn header_mut(&mut self) -> &mut ShmHeader {
-        unsafe { &mut *(self.ptr as *mut ShmHeader) }
+    /// Signal peers that this rank encountered a fatal error or is shutting down abruptly.
+    pub fn signal_abort(&self) {
+        self.header().abort_flag.store(1, Ordering::Release);
+    }
+
+    pub fn is_aborted(&self) -> bool {
+        self.header().abort_flag.load(Ordering::Acquire) != 0
+    }
+
+    fn header(&self) -> &ShmHeader {
+        unsafe { &*(self.ptr as *const ShmHeader) }
     }
 
     fn payload_slice(&self) -> &[u8] {
@@ -328,27 +378,51 @@ impl ShmChannel {
 
     /// Rank 0 broadcasts a command to all workers (1..world_size).
     pub fn broadcast(&mut self, payload: &TpBatchPayload) -> Result<()> {
+        self.broadcast_with_check(payload, || Ok(()))
+    }
+
+    /// Rank 0 broadcasts a command while polling `check_peers` if workers are slow/dead.
+    pub fn broadcast_with_check<F>(&mut self, payload: &TpBatchPayload, mut check_peers: F) -> Result<()>
+    where
+        F: FnMut() -> Result<()>,
+    {
         assert_eq!(self.rank, 0);
         // Wait until all workers finished previous generation before overwriting payload.
         if self.last_gen > 0 {
             for r in 1..self.world_size {
+                let mut spins = 0u32;
                 while self.header().worker_done[r].load(Ordering::Acquire) < self.last_gen {
-                    std::hint::spin_loop();
+                    if self.is_aborted() {
+                        bail!("TP peer signaled abort while waiting for rank {r}");
+                    }
+                    spins += 1;
+                    if spins < 2000 {
+                        std::hint::spin_loop();
+                    } else {
+                        if spins % 1024 == 0 {
+                            check_peers()?;
+                        }
+                        std::thread::yield_now();
+                    }
                 }
             }
+        }
+        if self.is_aborted() {
+            bail!("TP channel aborted before broadcast");
         }
         let written = payload
             .encode_into(self.payload_slice_mut())
             .context("encode TP payload")?;
         let next_gen = self.last_gen + 1;
-        let hdr = self.header_mut();
-        hdr.cmd_kind = payload.kind as u32;
-        hdr.num_seqs = payload.num_seqs;
-        hdr.num_tokens = payload.num_tokens;
-        hdr.max_seqlen_q = payload.max_seqlen_q;
-        hdr.max_seqlen_k = payload.max_seqlen_k;
-        hdr.max_blocks_per_seq = payload.max_blocks_per_seq;
-        hdr.payload_bytes = written as u32;
+        let hdr = self.header();
+        hdr.cmd_kind.store(payload.kind as u32, Ordering::Relaxed);
+        hdr.num_seqs.store(payload.num_seqs, Ordering::Relaxed);
+        hdr.num_tokens.store(payload.num_tokens, Ordering::Relaxed);
+        hdr.max_seqlen_q.store(payload.max_seqlen_q, Ordering::Relaxed);
+        hdr.max_seqlen_k.store(payload.max_seqlen_k, Ordering::Relaxed);
+        hdr.max_blocks_per_seq
+            .store(payload.max_blocks_per_seq, Ordering::Relaxed);
+        hdr.payload_bytes.store(written as u32, Ordering::Relaxed);
         hdr.generation.store(next_gen, Ordering::Release);
         self.last_gen = next_gen;
         Ok(())
@@ -356,27 +430,44 @@ impl ShmChannel {
 
     /// Worker rank (> 0) waits for the next generation and decodes the batch payload.
     pub fn recv(&mut self) -> Result<TpBatchPayload> {
-        assert!(self.rank > 0);
+        self.recv_with_check(|| Ok(()))
+    }
+
+    /// Worker rank (> 0) waits for the next generation while periodically calling `check_parent`.
+    pub fn recv_with_check<F>(&mut self, mut check_parent: F) -> Result<TpBatchPayload>
+    where
+        F: FnMut() -> Result<()>,
+    {
+        assert!(self.rank > 0 && self.rank < self.world_size);
         let target = self.last_gen + 1;
         let mut spins = 0u32;
         while self.header().generation.load(Ordering::Acquire) < target {
+            if self.is_aborted() {
+                bail!("TP rank 0 signaled abort");
+            }
             spins += 1;
             if spins < 2000 {
                 std::hint::spin_loop();
             } else {
+                if spins % 1024 == 0 {
+                    check_parent()?;
+                }
                 std::thread::yield_now();
             }
         }
         let hdr = self.header();
-        let len = hdr.payload_bytes as usize;
+        let len = hdr.payload_bytes.load(Ordering::Relaxed) as usize;
+        if len > SHM_CAPACITY_BYTES {
+            bail!("TP SHM payload_bytes ({len}) exceeds capacity ({SHM_CAPACITY_BYTES})");
+        }
         let payload = TpBatchPayload::decode_from(hdr, &self.payload_slice()[..len])?;
         self.last_gen = target;
         Ok(payload)
     }
 
-    /// Worker acknowledges it has finished reading the payload for the current generation.
+    /// Worker acknowledges it has finished processing the current generation.
     pub fn ack(&self) {
-        assert!(self.rank > 0);
+        assert!(self.rank > 0 && self.rank < self.world_size);
         self.header().worker_done[self.rank].store(self.last_gen, Ordering::Release);
     }
 }
@@ -385,7 +476,7 @@ impl Drop for ShmChannel {
     fn drop(&mut self) {
         unsafe {
             libc::munmap(self.ptr as *mut libc::c_void, self.size);
-            if self.owner {
+            if self.owner && !self.unlinked {
                 libc::shm_unlink(self.name.as_ptr());
             }
         }

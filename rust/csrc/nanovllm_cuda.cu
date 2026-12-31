@@ -22,6 +22,11 @@ static int set_cublas_err(cublasStatus_t st, const char* ctx) {
     return static_cast<int>(st);
 }
 
+static int set_arg_err(const char* msg) {
+    std::snprintf(g_last_error, sizeof(g_last_error), "Invalid argument: %s", msg);
+    return static_cast<int>(cudaErrorInvalidValue);
+}
+
 const char* nv_last_error_string(void) {
     return g_last_error;
 }
@@ -121,6 +126,7 @@ int nv_stream_synchronize(NvStream s) {
 }
 
 int nv_graph_begin_capture(NvStream s) {
+    if (!s) return set_arg_err("nv_graph_begin_capture: null stream");
     return set_cuda_err(
         cudaStreamBeginCapture(s->stream, cudaStreamCaptureModeRelaxed),
         "cudaStreamBeginCapture"
@@ -128,6 +134,8 @@ int nv_graph_begin_capture(NvStream s) {
 }
 
 int nv_graph_end_capture(NvStream s, NvGraph* out_graph) {
+    if (!s || !out_graph) return set_arg_err("nv_graph_end_capture: null stream or out_graph");
+    *out_graph = nullptr;
     auto* g = new NvGraphOpaque{};
     cudaError_t err = cudaStreamEndCapture(s->stream, &g->graph);
     if (err != cudaSuccess) {
@@ -145,6 +153,7 @@ int nv_graph_end_capture(NvStream s, NvGraph* out_graph) {
 }
 
 int nv_graph_launch(NvGraph g, NvStream s) {
+    if (!g || !s) return set_arg_err("nv_graph_launch: null graph or stream");
     return set_cuda_err(cudaGraphLaunch(g->exec, s->stream), "cudaGraphLaunch");
 }
 
@@ -168,11 +177,12 @@ struct NvCublasLtOpaque {
 
 __global__ void add_bias_bf16_kernel(__nv_bfloat16* __restrict__ out,
                                      const __nv_bfloat16* __restrict__ bias,
-                                     int m, int n) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = m * n;
-    if (idx < total) {
-        int col = idx % n;
+                                     size_t total, size_t n) {
+    size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += stride) {
+        size_t col = idx % n;
         float v = __bfloat162float(out[idx]) + __bfloat162float(bias[col]);
         out[idx] = __float2bfloat16(v);
     }
@@ -218,7 +228,12 @@ int nv_cublaslt_gemm_bf16(
     int k,
     NvStream s
 ) {
+    if (!h) return set_arg_err("nv_cublaslt_gemm_bf16: null cublasLt handle");
+    if (m < 0 || n < 0 || k < 0) return set_arg_err("nv_cublaslt_gemm_bf16: negative dimension");
     if (m == 0 || n == 0 || k == 0) return 0;
+    if (!a_bf16 || !b_bf16 || !d_bf16) {
+        return set_arg_err("nv_cublaslt_gemm_bf16: null matrix pointer");
+    }
     cudaStream_t stream = s ? s->stream : nullptr;
 
     cublasLtMatmulDesc_t op_desc = nullptr;
@@ -227,43 +242,83 @@ int nv_cublaslt_gemm_bf16(
     cublasLtMatrixLayout_t d_desc = nullptr; // Output D[m, n] row-major == [n, m] col-major
     cublasLtMatmulPreference_t pref = nullptr;
 
-    cublasStatus_t st = cublasLtMatmulDescCreate(&op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
-    if (st != CUBLAS_STATUS_SUCCESS) return set_cublas_err(st, "MatmulDescCreate");
+    auto cleanup = [&]() {
+        if (pref) cublasLtMatmulPreferenceDestroy(pref);
+        if (d_desc) cublasLtMatrixLayoutDestroy(d_desc);
+        if (a_desc) cublasLtMatrixLayoutDestroy(a_desc);
+        if (b_desc) cublasLtMatrixLayoutDestroy(b_desc);
+        if (op_desc) cublasLtMatmulDescDestroy(op_desc);
+    };
+
+    #define CHECK_CUBLAS(expr, ctx)                       \
+        do {                                              \
+            cublasStatus_t _st = (expr);                  \
+            if (_st != CUBLAS_STATUS_SUCCESS) {           \
+                cleanup();                                \
+                return set_cublas_err(_st, (ctx));        \
+            }                                             \
+        } while (0)
+
+    CHECK_CUBLAS(
+        cublasLtMatmulDescCreate(&op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F),
+        "cublasLtMatmulDescCreate"
+    );
 
     cublasOperation_t trans_a = CUBLAS_OP_T;
     cublasOperation_t trans_b = CUBLAS_OP_N;
-    cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a));
-    cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b));
+    CHECK_CUBLAS(
+        cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a)),
+        "MatmulDescSetAttribute(TRANSA)"
+    );
+    CHECK_CUBLAS(
+        cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b)),
+        "MatmulDescSetAttribute(TRANSB)"
+    );
 
     bool fused_bias = false;
     if (bias_bf16 != nullptr) {
         cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_BIAS;
         cudaDataType_t bias_type = CUDA_R_16BF;
-        cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue));
-        cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias_bf16, sizeof(bias_bf16));
-        cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bias_type, sizeof(bias_type));
+        CHECK_CUBLAS(
+            cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue)),
+            "MatmulDescSetAttribute(EPILOGUE)"
+        );
+        CHECK_CUBLAS(
+            cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias_bf16, sizeof(bias_bf16)),
+            "MatmulDescSetAttribute(BIAS_POINTER)"
+        );
+        CHECK_CUBLAS(
+            cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bias_type, sizeof(bias_type)),
+            "MatmulDescSetAttribute(BIAS_DATA_TYPE)"
+        );
         fused_bias = true;
     }
 
-    cublasLtMatrixLayoutCreate(&b_desc, CUDA_R_16BF, k, n, k);
-    cublasLtMatrixLayoutCreate(&a_desc, CUDA_R_16BF, k, m, k);
-    cublasLtMatrixLayoutCreate(&d_desc, CUDA_R_16BF, n, m, n);
+    CHECK_CUBLAS(cublasLtMatrixLayoutCreate(&b_desc, CUDA_R_16BF, k, n, k), "MatrixLayoutCreate(B)");
+    CHECK_CUBLAS(cublasLtMatrixLayoutCreate(&a_desc, CUDA_R_16BF, k, m, k), "MatrixLayoutCreate(A)");
+    CHECK_CUBLAS(cublasLtMatrixLayoutCreate(&d_desc, CUDA_R_16BF, n, m, n), "MatrixLayoutCreate(D)");
 
-    cublasLtMatmulPreferenceCreate(&pref);
-    cublasLtMatmulPreferenceSetAttribute(
-        pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &h->workspace_bytes, sizeof(h->workspace_bytes)
+    CHECK_CUBLAS(cublasLtMatmulPreferenceCreate(&pref), "MatmulPreferenceCreate");
+    CHECK_CUBLAS(
+        cublasLtMatmulPreferenceSetAttribute(
+            pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &h->workspace_bytes, sizeof(h->workspace_bytes)
+        ),
+        "MatmulPreferenceSetAttribute(MAX_WORKSPACE)"
     );
 
     cublasLtMatmulHeuristicResult_t heur{};
     int returned = 0;
-    st = cublasLtMatmulAlgoGetHeuristic(
+    cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(
         h->handle, op_desc, b_desc, a_desc, d_desc, d_desc, pref, 1, &heur, &returned
     );
 
     bool need_bias_fallback = false;
     if ((st != CUBLAS_STATUS_SUCCESS || returned == 0) && fused_bias) {
         cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_DEFAULT;
-        cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue));
+        CHECK_CUBLAS(
+            cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue)),
+            "MatmulDescSetAttribute(EPILOGUE_DEFAULT)"
+        );
         st = cublasLtMatmulAlgoGetHeuristic(
             h->handle, op_desc, b_desc, a_desc, d_desc, d_desc, pref, 1, &heur, &returned
         );
@@ -272,57 +327,43 @@ int nv_cublaslt_gemm_bf16(
 
     float alpha = 1.0f;
     float beta = 0.0f;
-    if (st == CUBLAS_STATUS_SUCCESS && returned > 0) {
-        st = cublasLtMatmul(
-            h->handle,
-            op_desc,
-            &alpha,
-            b_bf16, b_desc,
-            a_bf16, a_desc,
-            &beta,
-            d_bf16, d_desc,
-            d_bf16, d_desc,
-            &heur.algo,
-            h->workspace,
-            h->workspace_bytes,
-            stream
-        );
-    } else {
-        st = cublasLtMatmul(
-            h->handle,
-            op_desc,
-            &alpha,
-            b_bf16, b_desc,
-            a_bf16, a_desc,
-            &beta,
-            d_bf16, d_desc,
-            d_bf16, d_desc,
-            nullptr,
-            h->workspace,
-            h->workspace_bytes,
-            stream
-        );
-    }
+    const cublasLtMatmulAlgo_t* algo_ptr = (st == CUBLAS_STATUS_SUCCESS && returned > 0) ? &heur.algo : nullptr;
+    st = cublasLtMatmul(
+        h->handle,
+        op_desc,
+        &alpha,
+        b_bf16, b_desc,
+        a_bf16, a_desc,
+        &beta,
+        d_bf16, d_desc,
+        d_bf16, d_desc,
+        algo_ptr,
+        h->workspace,
+        h->workspace_bytes,
+        stream
+    );
 
-    cublasLtMatmulPreferenceDestroy(pref);
-    cublasLtMatrixLayoutDestroy(d_desc);
-    cublasLtMatrixLayoutDestroy(a_desc);
-    cublasLtMatrixLayoutDestroy(b_desc);
-    cublasLtMatmulDescDestroy(op_desc);
+    #undef CHECK_CUBLAS
+    cleanup();
 
     if (st != CUBLAS_STATUS_SUCCESS) {
         return set_cublas_err(st, "cublasLtMatmul");
     }
 
     if (need_bias_fallback && bias_bf16 != nullptr) {
-        int total = m * n;
-        int threads = 256;
-        int blocks = (total + threads - 1) / threads;
+        size_t total = static_cast<size_t>(m) * static_cast<size_t>(n);
+        constexpr int threads = 256;
+        size_t blocks_needed = (total + threads - 1) / threads;
+        unsigned int blocks = blocks_needed > 65535u * 1024u
+            ? 65535u * 1024u
+            : static_cast<unsigned int>(blocks_needed);
         add_bias_bf16_kernel<<<blocks, threads, 0, stream>>>(
             static_cast<__nv_bfloat16*>(d_bf16),
             static_cast<const __nv_bfloat16*>(bias_bf16),
-            m, n
+            total,
+            static_cast<size_t>(n)
         );
+        return set_cuda_err(cudaGetLastError(), "add_bias_bf16_kernel");
     }
     return 0;
 }
@@ -395,9 +436,10 @@ int nv_embedding_bf16(
     return set_cuda_err(cudaGetLastError(), "embedding_bf16_kernel");
 }
 
+// Note: out and x may alias (e.g. in-place QK-Norm), so do NOT mark them __restrict__.
 __global__ void rms_norm_bf16_kernel(
-    __nv_bfloat16* __restrict__ out,
-    const __nv_bfloat16* __restrict__ x,
+    __nv_bfloat16* out,
+    const __nv_bfloat16* x,
     const __nv_bfloat16* __restrict__ weight,
     int hidden_size,
     float eps
@@ -758,7 +800,7 @@ __global__ void paged_prefill_attention_bf16_kernel(
         }
     }
 
-    float m_w = -1e30f;
+    float m_w = -INFINITY;
     float l_w = 0.0f;
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
@@ -819,7 +861,7 @@ __global__ void paged_prefill_attention_bf16_kernel(
     __syncthreads();
 
     if (wid == 0) {
-        float g_m = -1e30f;
+        float g_m = -INFINITY;
         #pragma unroll
         for (int w = 0; w < NUM_WARPS; ++w) {
             if (s_l[w] > 0.0f) g_m = fmaxf(g_m, s_m[w]);
@@ -868,7 +910,26 @@ int nv_paged_prefill_attention_bf16(
     float softmax_scale,
     NvStream s
 ) {
+    if (num_seqs < 0 || total_q < 0) {
+        return set_arg_err("nv_paged_prefill_attention_bf16: negative num_seqs or total_q");
+    }
     if (total_q == 0 || num_seqs == 0) return 0;
+    if (num_heads <= 0 || num_kv_heads <= 0 || (num_heads % num_kv_heads) != 0) {
+        return set_arg_err("nv_paged_prefill_attention_bf16: invalid num_heads/num_kv_heads");
+    }
+    if (head_dim <= 0 || head_dim > 256 || (head_dim % 32) != 0) {
+        return set_arg_err("nv_paged_prefill_attention_bf16: head_dim must be multiple of 32 in (0, 256]");
+    }
+    if (!q_bf16 || !out_bf16 || !cu_seqlens_q || !cu_seqlens_k) {
+        return set_arg_err("nv_paged_prefill_attention_bf16: null required pointer");
+    }
+    if (block_tables != nullptr) {
+        if (!k_cache_bf16 || !v_cache_bf16 || block_size <= 0 || max_blocks_per_seq <= 0) {
+            return set_arg_err("nv_paged_prefill_attention_bf16: invalid paged KV arguments");
+        }
+    } else if (!k_bf16 || !v_bf16) {
+        return set_arg_err("nv_paged_prefill_attention_bf16: null contiguous k/v pointer");
+    }
     dim3 grid(total_q, num_heads);
     constexpr int NUM_WARPS = 4;
     paged_prefill_attention_bf16_kernel<NUM_WARPS><<<grid, NUM_WARPS * 32, 0, s ? s->stream : nullptr>>>(
@@ -930,7 +991,7 @@ __global__ void paged_decode_attention_bf16_kernel(
         }
     }
 
-    float m_w = -1e30f;
+    float m_w = -INFINITY;
     float l_w = 0.0f;
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
@@ -983,7 +1044,7 @@ __global__ void paged_decode_attention_bf16_kernel(
     __syncthreads();
 
     if (wid == 0) {
-        float g_m = -1e30f;
+        float g_m = -INFINITY;
         #pragma unroll
         for (int w = 0; w < NUM_WARPS; ++w) {
             if (s_l[w] > 0.0f) g_m = fmaxf(g_m, s_m[w]);
@@ -1028,7 +1089,22 @@ int nv_paged_decode_attention_bf16(
     float softmax_scale,
     NvStream s
 ) {
+    if (batch_size < 0) {
+        return set_arg_err("nv_paged_decode_attention_bf16: negative batch_size");
+    }
     if (batch_size == 0) return 0;
+    if (num_heads <= 0 || num_kv_heads <= 0 || (num_heads % num_kv_heads) != 0) {
+        return set_arg_err("nv_paged_decode_attention_bf16: invalid num_heads/num_kv_heads");
+    }
+    if (head_dim <= 0 || head_dim > 256 || (head_dim % 32) != 0) {
+        return set_arg_err("nv_paged_decode_attention_bf16: head_dim must be multiple of 32 in (0, 256]");
+    }
+    if (block_size <= 0 || max_blocks_per_seq <= 0) {
+        return set_arg_err("nv_paged_decode_attention_bf16: block_size and max_blocks_per_seq must be positive");
+    }
+    if (!q_bf16 || !k_cache_bf16 || !v_cache_bf16 || !out_bf16 || !context_lens || !block_tables) {
+        return set_arg_err("nv_paged_decode_attention_bf16: null required pointer");
+    }
     dim3 grid(batch_size, num_heads);
     constexpr int NUM_WARPS = 8;
     paged_decode_attention_bf16_kernel<NUM_WARPS><<<grid, NUM_WARPS * 32, 0, s ? s->stream : nullptr>>>(
@@ -1163,14 +1239,15 @@ int nv_copy_2d_i32(
     return set_cuda_err(cudaGetLastError(), "copy_2d_i32_kernel");
 }
 
-__device__ __forceinline__ float hash_uniform_open01(uint64_t seed, uint64_t idx) {
+__device__ __forceinline__ double hash_uniform_open01(uint64_t seed, uint64_t idx) {
     uint64_t z = seed + idx * 0x9e3779b97f4a7c15ULL;
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
     z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
     z = z ^ (z >> 31);
-    // Map to (0, 1) strictly avoiding 0.0
-    uint32_t r = static_cast<uint32_t>(z >> 40);
-    return (static_cast<float>(r) + 0.5f) * (1.0f / 16777216.0f);
+    // 52-bit uniform in (0, 1): IEEE 754 double has 53-bit significand, so
+    // (double(r) + 0.5) is exact for all r in [0, 2^52 - 1] and u is strictly in (0, 1).
+    uint64_t r = z >> 12;
+    return (static_cast<double>(r) + 0.5) * (1.0 / 4503599627370496.0);
 }
 
 __global__ void sample_bf16_kernel(
@@ -1185,7 +1262,7 @@ __global__ void sample_bf16_kernel(
     float temp = temperatures ? temperatures[row] : 0.0f;
     bool greedy = (temp <= 0.0f);
 
-    float best_val = -1e30f;
+    float best_val = -INFINITY;
     int best_idx = 0;
 
     if (greedy) {
@@ -1201,8 +1278,8 @@ __global__ void sample_bf16_kernel(
         float inv_temp = 1.0f / temp;
         uint64_t row_seed = rng_seed ^ (static_cast<uint64_t>(row) * 0xd6e8feb86659fd93ULL);
         for (int i = threadIdx.x; i < vocab_size; i += blockDim.x) {
-            float u = hash_uniform_open01(row_seed, static_cast<uint64_t>(i));
-            float gumbel = -logf(-logf(u));
+            double u = hash_uniform_open01(row_seed, static_cast<uint64_t>(i));
+            float gumbel = static_cast<float>(-log(-log(u)));
             float v = __bfloat162float(row_ptr[i]) * inv_temp + gumbel;
             if (v > best_val || (v == best_val && i < best_idx)) {
                 best_val = v;
@@ -1244,7 +1321,11 @@ int nv_sample_bf16(
     uint64_t rng_seed,
     NvStream s
 ) {
+    if (batch_size < 0) return set_arg_err("nv_sample_bf16: negative batch_size");
     if (batch_size == 0) return 0;
+    if (vocab_size <= 0 || !logits_bf16 || !out_tokens) {
+        return set_arg_err("nv_sample_bf16: invalid vocab_size or null pointer");
+    }
     sample_bf16_kernel<<<batch_size, 256, 0, s ? s->stream : nullptr>>>(
         static_cast<const __nv_bfloat16*>(logits_bf16),
         temperatures,
@@ -1345,9 +1426,22 @@ int nv_nccl_comm_destroy(NvNccl c) {
 }
 
 int nv_nccl_all_reduce_bf16(NvNccl c, void* buf_bf16, size_t count, NvStream s) {
+    if (!c || (!buf_bf16 && count > 0)) {
+        return set_arg_err("nv_nccl_all_reduce_bf16: null comm or buffer");
+    }
     return set_nccl_err(
         ncclAllReduce(buf_bf16, buf_bf16, count, ncclBfloat16, ncclSum, c->comm, s ? s->stream : nullptr),
         "ncclAllReduce"
+    );
+}
+
+int nv_nccl_all_reduce_min_i64(NvNccl c, int64_t* buf_i64, size_t count, NvStream s) {
+    if (!c || (!buf_i64 && count > 0)) {
+        return set_arg_err("nv_nccl_all_reduce_min_i64: null comm or buffer");
+    }
+    return set_nccl_err(
+        ncclAllReduce(buf_i64, buf_i64, count, ncclInt64, ncclMin, c->comm, s ? s->stream : nullptr),
+        "ncclAllReduce(min_i64)"
     );
 }
 
@@ -1358,6 +1452,9 @@ int nv_nccl_all_gather_bf16(
     size_t send_count,
     NvStream s
 ) {
+    if (!c || ((!send_bf16 || !recv_bf16) && send_count > 0)) {
+        return set_arg_err("nv_nccl_all_gather_bf16: null comm or buffer");
+    }
     return set_nccl_err(
         ncclAllGather(send_bf16, recv_bf16, send_count, ncclBfloat16, c->comm, s ? s->stream : nullptr),
         "ncclAllGather"
@@ -1369,5 +1466,6 @@ int nv_nccl_get_unique_id(uint8_t[128]) { std::snprintf(g_last_error, sizeof(g_l
 int nv_nccl_comm_init_rank(NvNccl*, int, const uint8_t[128], int) { std::snprintf(g_last_error, sizeof(g_last_error), "NCCL not compiled"); return -1; }
 int nv_nccl_comm_destroy(NvNccl) { return 0; }
 int nv_nccl_all_reduce_bf16(NvNccl, void*, size_t, NvStream) { std::snprintf(g_last_error, sizeof(g_last_error), "NCCL not compiled"); return -1; }
+int nv_nccl_all_reduce_min_i64(NvNccl, int64_t*, size_t, NvStream) { std::snprintf(g_last_error, sizeof(g_last_error), "NCCL not compiled"); return -1; }
 int nv_nccl_all_gather_bf16(NvNccl, const void*, void*, size_t, NvStream) { std::snprintf(g_last_error, sizeof(g_last_error), "NCCL not compiled"); return -1; }
 #endif

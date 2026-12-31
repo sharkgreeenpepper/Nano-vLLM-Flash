@@ -324,3 +324,167 @@ fn test_reject_final_kv_overflow_but_allow_uncached_final_token() {
         .unwrap();
     assert_eq!(engine.scheduler.waiting.len(), 1);
 }
+
+#[tokio::test]
+async fn test_add_request_usize_max_overflow_rejected() {
+    let (factory, _) = make_factory(vec![23], Duration::ZERO);
+    let worker = InferenceWorker::start(factory, 16).await.unwrap();
+    let app = create_router(Arc::clone(&worker));
+
+    // Previously `token_ids.len() + usize::MAX` wrapped around in release or panicked in debug.
+    let req = Request::builder()
+        .method("POST")
+        .uri("/generate")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"prompt": [1, 2], "max_tokens": usize::MAX}).to_string(),
+        ))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // Worker must still be healthy after rejecting overflow input.
+    let health = worker.health().await.unwrap();
+    assert_eq!(health.status, "ok");
+    assert_eq!(health.active, 0);
+    worker.stop().await;
+}
+
+#[tokio::test]
+async fn test_http_delete_cancel_endpoint() {
+    let (factory, _) = make_factory(vec![23], Duration::from_millis(5));
+    let worker = InferenceWorker::start(factory, 16).await.unwrap();
+    let app = create_router(Arc::clone(&worker));
+
+    let body = GenerateRequest {
+        prompt: PromptField::Tokens(vec![1; 8]),
+        temperature: 0.0,
+        max_tokens: 100,
+        stream: false,
+        request_id: Some("cancel-me".to_string()),
+        ignore_eos: true,
+    };
+    let (_tag, mut rx) = worker.submit(body, "cancel-me".to_string()).await.unwrap();
+
+    // DELETE active request -> 200 OK
+    let req = Request::builder()
+        .method("DELETE")
+        .uri("/requests/cancel-me")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let val: serde_json::Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(val["request_id"], "cancel-me");
+    assert_eq!(val["cancelled"], true);
+
+    // Stream receives cancelled Done event
+    let item = rx.recv().await.expect("expected Done event");
+    match item {
+        StreamItem::Done(d) => assert_eq!(d.finish_reason, "cancelled"),
+        StreamItem::Token(_) => panic!("non-streaming request should not emit Token events"),
+    }
+
+    // DELETE again -> 404 Not Found
+    let req = Request::builder()
+        .method("DELETE")
+        .uri("/requests/cancel-me")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    let health = worker.health().await.unwrap();
+    assert_eq!(health.active, 0);
+    assert_eq!(health.kv_used, 0);
+    worker.stop().await;
+}
+
+struct PanickingRunner;
+
+impl ModelRunner for PanickingRunner {
+    fn run(&mut self, _seqs: &[&Sequence], _is_prefill: bool) -> Result<Vec<u32>> {
+        panic!("simulated GPU kernel panic");
+    }
+}
+
+#[tokio::test]
+async fn test_worker_panic_isolation_and_sse_error_event() {
+    let factory = || {
+        let mut config = Config::for_test();
+        config.eos = 99;
+        let tok: Arc<dyn TokenizerBackend> = Arc::new(ByteTestTokenizer::new());
+        Ok(LLMEngine::new(config, PanickingRunner, tok))
+    };
+    let worker = InferenceWorker::start(factory, 16).await.unwrap();
+    let app = create_router(Arc::clone(&worker));
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/generate")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"prompt": [1, 2], "max_tokens": 4, "stream": true}).to_string(),
+        ))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8(body_bytes.to_vec()).unwrap();
+    assert!(text.contains("event: done"), "expected terminal done event, got: {text}");
+    assert!(
+        text.contains("\"finish_reason\":\"error\""),
+        "expected error finish_reason, got: {text}"
+    );
+    assert!(
+        text.contains("simulated GPU kernel panic"),
+        "expected panic detail in error event, got: {text}"
+    );
+
+    // Subsequent requests must receive 503 Service Unavailable without lock-poisoning panics.
+    let health_req = Request::builder()
+        .method("GET")
+        .uri("/health")
+        .body(Body::empty())
+        .unwrap();
+    let health_resp = app.clone().oneshot(health_req).await.unwrap();
+    assert_eq!(health_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    worker.stop().await;
+}
+
+#[test]
+fn test_text_accumulator_skipped_special_tokens_stay_bounded() {
+    let tok = ByteTestTokenizer::new();
+    let mut acc = TextAccumulator::new();
+    acc.push(23); // "!"
+    assert_eq!(acc.flush(&tok, false).unwrap(), "!");
+    // Push 200 consecutive skipped <eos> tokens (ignore_eos=true scenario)
+    for _ in 0..200 {
+        acc.push(99);
+        assert_eq!(acc.flush(&tok, false).unwrap(), "");
+    }
+    // Subsequent real token must still decode cleanly
+    acc.push(23);
+    assert_eq!(acc.flush(&tok, false).unwrap(), "!");
+    assert_eq!(acc.flush(&tok, true).unwrap(), "");
+    assert_eq!(acc.text, "!!");
+}
+
+#[test]
+fn test_eos_precedence_tokenizer_over_hf_config() {
+    let mut config = Config::for_test();
+    config.eos = -1;
+    config.hf_config.eos_token_id = Some(nanovllm_core::config::EosTokenId::Single(42));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let runner = FakeRunner {
+        tokens: vec![99],
+        delay: Duration::ZERO,
+        calls,
+    };
+    let tok: Arc<dyn TokenizerBackend> = Arc::new(ByteTestTokenizer::new()); // eos_token_id = Some(99)
+    let engine = LLMEngine::new(config, runner, tok);
+    // Tokenizer's eos_token_id (99) must take precedence over config.json's (42).
+    assert_eq!(engine.config.eos, 99);
+}
