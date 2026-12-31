@@ -1,0 +1,31 @@
+[package]
+name = "nanovllm-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nanovllm-rs"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+crossbeam-channel.workspace = true
+futures-core.workspace = true
+futures-util.workspace = true
+libc.workspace = true
+nanovllm-core = { path = "../nanovllm-core" }
+nanovllm-cuda = { path = "../nanovllm-cuda" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+http-body-util = "0.1"
+tokenizers.workspace = true
+tower.workspace = true

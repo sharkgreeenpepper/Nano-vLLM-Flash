@@ -1,0 +1,15 @@
+[package]
+name = "nanovllm-cuda"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+links = "nanovllm_cuda"
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+nanovllm-core = { path = "../nanovllm-core" }
+safetensors.workspace = true
+tracing.workspace = true
+uuid.workspace = true
